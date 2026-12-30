@@ -873,6 +873,21 @@ div.stButton>button:hover {background:#128454;color:white;}
 </style>
 """, unsafe_allow_html=True)
 
+def use_selected_fixture():
+    # Runs before the page redraws, so widget values may still be changed.
+    idx = st.session_state.api_fixture_labels.index(st.session_state.selected_api_fixture)
+    selected = st.session_state.api_fixtures[idx]
+    st.session_state.home = (selected.get("homeTeam") or {}).get("name", "")
+    st.session_state.away = (selected.get("awayTeam") or {}).get("name", "")
+    raw_date = selected.get("utcDate", "")
+    if raw_date:
+        try:
+            st.session_state.match_date = datetime.fromisoformat(raw_date.replace("Z", "+00:00")).date()
+        except ValueError:
+            pass
+    st.session_state.fixture_applied = True
+
+
 with st.sidebar:
     st.title("⚽ BahiaBet")
     st.caption("PREDICTION INTELLIGENCE V4.0 · STAGE 1")
@@ -932,19 +947,9 @@ if page == "Match Research":
             if st.session_state.api_fixtures:
                 labels = st.session_state.api_fixture_labels
                 selected_label = st.selectbox("Retrieved fixtures", labels, key="selected_api_fixture")
-                if st.button("Use selected fixture", use_container_width=True):
-                    idx = labels.index(selected_label)
-                    selected = st.session_state.api_fixtures[idx]
-                    st.session_state.home = (selected.get("homeTeam") or {}).get("name", "")
-                    st.session_state.away = (selected.get("awayTeam") or {}).get("name", "")
-                    raw_date = selected.get("utcDate", "")
-                    if raw_date:
-                        try:
-                            st.session_state.match_date = datetime.fromisoformat(raw_date.replace("Z", "+00:00")).date()
-                        except ValueError:
-                            pass
+                st.button("Use selected fixture", on_click=use_selected_fixture, use_container_width=True)
+                if st.session_state.pop("fixture_applied", False):
                     st.success("Teams and date filled from the API fixture.")
-                    st.rerun()
                 with st.expander("View retrieved fixture data"):
                     for match in st.session_state.api_fixtures:
                         st.write(format_fixture(match))
