@@ -4,16 +4,12 @@ import json
 import uuid
 import re
 import math
-import csv
-import io
-import os
-import tempfile
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlparse, urlencode
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
-st.set_page_config(page_title="BahiaBet V4.0 S1", page_icon="⚽", layout="wide")
+st.set_page_config(page_title="BahiaBet V3.4", page_icon="⚽", layout="wide")
 
 DB = "bahiabet.db"
 API_BASE = "https://api.football-data.org/v4"
@@ -73,15 +69,6 @@ def init_db():
             home_xg REAL, away_xg REAL, predicted_score TEXT,
             actual_home INTEGER, actual_away INTEGER, evaluated TEXT
         )""")
-        columns = [r[1] for r in conn.execute("PRAGMA table_info(predictions)")]
-        missing = [c for c in ("kickoff_utc", "created_utc", "fixture_id") if c not in columns]
-        if missing:
-            if any(conn.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone() for t in ("matches", "api_cache", "predictions")):
-                stamp = datetime.now().strftime("%Y%m%d%H%M%S")
-                with open(f"{DB}.pre_timing_{stamp}.bak", "wb") as f:
-                    f.write(db_backup_bytes())
-            for column in missing:
-                conn.execute(f"ALTER TABLE predictions ADD COLUMN {column} TEXT")
 
 
 def save_match(mid, competition, home, away, match_date, research, sources, research_dates, claims):
@@ -291,46 +278,32 @@ def norm_team(name):
 
 def team_name_matches(left, right):
     a, b = norm_team(left), norm_team(right)
-    return bool(a) and a == b
-
-
-def team_key(team):
-    return team.get("id") or "name:" + norm_team(team.get("name"))
-
-
-def resolve_team(matches, name):
-    """Return exactly one team ID, or None. Never guesses from part of a name."""
-    if isinstance(name, int):
-        return name
-    target = norm_team(name)
-    if not target:
-        return None
-    for field in ("name", "shortName", "tla"):
-        keys = {team_key(t) for m in matches
-                for t in (m.get("homeTeam") or {}, m.get("awayTeam") or {})
-                if norm_team(t.get(field)) == target}
-        if keys:
-            return keys.pop() if len(keys) == 1 else None
-    return None
+    return bool(a and b and (a == b or a in b or b in a))
 
 
 def team_matches(matches, team_name):
-    key = resolve_team(matches, team_name)
-    if key is None:
-        return []
-    return [m for m in matches if key in (team_key(m.get("homeTeam") or {}), team_key(m.get("awayTeam") or {}))]
+    exact = []
+    partial = []
+    target = norm_team(team_name)
+    for m in matches:
+        h = (m.get("homeTeam") or {}).get("name", "")
+        a = (m.get("awayTeam") or {}).get("name", "")
+        if norm_team(h) == target or norm_team(a) == target:
+            exact.append(m)
+        elif target and (team_name_matches(target, h) or team_name_matches(target, a)):
+            partial.append(m)
+    return exact if exact else partial
 
 
 def match_goals(match):
-    """Goals after 90 minutes; extra time and shootouts are excluded."""
-    if match.get("status", "FINISHED") != "FINISHED":
-        return None
     score = match.get("score") or {}
-    field = "fullTime" if score.get("duration", "REGULAR") == "REGULAR" else "regularTime"
-    goals = score.get(field) or {}
+    full = score.get("fullTime") or {}
+    h, a = full.get("home"), full.get("away")
+    if h is None or a is None:
+        return None
     try:
-        return int(goals["home"]), int(goals["away"])
-    except (KeyError, TypeError, ValueError):
+        return int(h), int(a)
+    except (TypeError, ValueError):
         return None
 
 
@@ -342,14 +315,13 @@ def weighted_average(values, weights):
 
 def summarize_team(matches, team_name):
     relevant = []
-    key = resolve_team(matches, team_name)
     for m in team_matches(matches, team_name):
         goals = match_goals(m)
         if goals is None:
             continue
         hname = (m.get("homeTeam") or {}).get("name", "")
         aname = (m.get("awayTeam") or {}).get("name", "")
-        is_home = team_key(m.get("homeTeam") or {}) == key
+        is_home = team_name_matches(team_name, hname)
         gf, ga = (goals[0], goals[1]) if is_home else (goals[1], goals[0])
         relevant.append({
             "date": (m.get("utcDate") or "")[:10],
@@ -384,14 +356,7 @@ def poisson_prob(k, lam):
     return math.exp(-lam) * (lam ** k) / math.factorial(k)
 
 
-def poisson_model(matches, home_name, away_name, before=None, neutral=False):
-    if before:
-        cut = str(before)[:10]
-        eve = str(date.fromisoformat(cut) - timedelta(days=1))
-        matches = [m for m in matches if "" < (m.get("utcDate") or "")[:10] < cut]
-        pair = {resolve_team(matches, home_name), resolve_team(matches, away_name)}
-        matches = [m for m in matches if not (m["utcDate"][:10] >= eve and
-                   {team_key(m.get("homeTeam") or {}), team_key(m.get("awayTeam") or {})} == pair)]
+def poisson_model(matches, home_name, away_name):
     finished = []
     for m in matches:
         goals = match_goals(m)
@@ -405,21 +370,10 @@ def poisson_model(matches, home_name, away_name, before=None, neutral=False):
     if league_home <= 0 or league_away <= 0:
         return None, "The competition scoring baseline is invalid."
 
-    keys = (resolve_team(matches, home_name), resolve_team(matches, away_name))
-    if None in keys or keys[0] == keys[1]:
-        return None, "A team could not be matched exactly in the earlier competition history. Use the fixture's full team names."
     hs = summarize_team(matches, home_name)
     aws = summarize_team(matches, away_name)
     if hs["n"] < 3 or aws["n"] < 3:
         return None, "Not enough recent results for both teams (at least 3 each are required)."
-
-    if neutral:
-        league_home = league_away = (league_home + league_away) / 2
-        for st_ in (hs, aws):
-            n = len(st_["all"])
-            gf = sum(x["gf"] for x in st_["all"]) / n
-            ga = sum(x["ga"] for x in st_["all"]) / n
-            st_.update(home_gf=gf, away_gf=gf, home_ga=ga, away_ga=ga, home_n=n, away_n=n)
 
     # Blend each team's recent rates with league rates to reduce small-sample noise.
     # Venue rates are used when available; overall recent rates remain the fallback.
@@ -479,256 +433,20 @@ def poisson_model(matches, home_name, away_name, before=None, neutral=False):
     return result, None
 
 
-
-MARKETS = {
-    "btts": lambda h, a: h > 0 and a > 0, "over1.5": lambda h, a: h + a > 1,
-    "over2.5": lambda h, a: h + a > 2, "over3.5": lambda h, a: h + a > 3
-}
-
-
-def calibration_table(rows):
-    pairs = {"1X2": [(r[k], r["actual_outcome"] == o) for r in rows
-                     for k, o in (("home_prob", "H"), ("draw_prob", "D"), ("away_prob", "A"))]}
-    for m in MARKETS:
-        pairs[m] = [(r[m + "_prob"], r[m + "_actual"]) for r in rows]
-    table = []
-    for market, values in pairs.items():
-        for b in range(10):
-            group = [(p, o) for p, o in values if min(int(p * 10), 9) == b]
-            if group:
-                table.append({"Market": market, "Range": f"{b*10}-{b*10+10}%", "N": len(group),
-                              "Mean predicted %": round(100 * sum(p for p, _ in group) / len(group), 1),
-                              "Observed %": round(100 * sum(o for _, o in group) / len(group), 1)})
-    return table
-
-
-def rows_to_csv(rows):
-    out = io.StringIO()
-    writer = csv.DictWriter(out, fieldnames=list(rows[0]))
-    writer.writeheader()
-    writer.writerows(rows)
-    return out.getvalue()
-
-
-def db_backup_bytes():
-    handle, path = tempfile.mkstemp()
-    os.close(handle)
-    source, target = connect(), sqlite3.connect(path)
-    source.backup(target)
-    source.close()
-    target.close()
-    with open(path, "rb") as f:
-        data = f.read()
-    os.remove(path)
-    return data
-
-
-def walk_forward_backtest(matches):
-    """Evaluate the existing Poisson model on past matches without future-data leakage.
-
-    For each target match, the model only receives completed matches from strictly
-    earlier calendar dates. Same-day matches are excluded to avoid relying on
-    kickoff ordering or results that may not have been available at prediction time.
-    """
-    finished = []
-    for match in matches:
-        goals = match_goals(match)
-        kickoff = (match.get("utcDate") or "")
-        match_day = kickoff[:10]
-        if goals is not None and len(match_day) == 10:
-            finished.append((match_day, match, goals[0], goals[1]))
-
-    finished.sort(key=lambda item: (item[0], item[1].get("utcDate", "")))
-    evaluated = []
-    skipped = 0
-    for match_day, target, actual_home, actual_away in finished:
-        # Strictly earlier dates only: never train on the target or same-day results.
-        prior_matches = [item[1] for item in finished if item[0] < match_day]
-        home_name = (target.get("homeTeam") or {}).get("name", "")
-        away_name = (target.get("awayTeam") or {}).get("name", "")
-        model, error = poisson_model(
-            prior_matches, team_key(target.get("homeTeam") or {}), team_key(target.get("awayTeam") or {}),
-            neutral=(target.get("competition") or {}).get("code") == "WC")
-        if error or not model:
-            skipped += 1
-            continue
-
-        probs = (model["home_prob"], model["draw_prob"], model["away_prob"])
-        actual_index = 0 if actual_home > actual_away else (1 if actual_home == actual_away else 2)
-        predicted_index = max(range(3), key=lambda index: probs[index])
-        one_hot = tuple(1.0 if index == actual_index else 0.0 for index in range(3))
-        brier = sum((prob - outcome) ** 2 for prob, outcome in zip(probs, one_hot))
-        log_loss = -math.log(max(1e-15, probs[actual_index]))
-        best_score = model["scores"][0]
-        n = len(prior_matches)
-        prior = [match_goals(m) for m in prior_matches]
-        freq = [(sum(test(h, a) for h, a in prior) + 1) / (n + 3)
-                for test in (lambda h, a: h > a, lambda h, a: h == a, lambda h, a: h < a)]
-        extra = {"base_brier": sum((p - o) ** 2 for p, o in zip(freq, one_hot)),
-                 "base_log_loss": -math.log(freq[actual_index])}
-        for name, test in MARKETS.items():
-            outcome = int(test(actual_home, actual_away))
-            p = model["btts"] if name == "btts" else model["over"][float(name[4:])]
-            base = (sum(test(h, a) for h, a in prior) + 1) / (n + 2)
-            extra.update({name + "_prob": p, name + "_actual": outcome,
-                          name + "_brier": (p - outcome) ** 2, name + "_base_brier": (base - outcome) ** 2})
-        evaluated.append({**extra,
-            "date": match_day,
-            "home": home_name,
-            "away": away_name,
-            "actual": f"{actual_home}-{actual_away}",
-            "predicted": f"{best_score[1]}-{best_score[2]}",
-            "actual_outcome": ("H", "D", "A")[actual_index],
-            "predicted_outcome": ("H", "D", "A")[predicted_index],
-            "home_prob": probs[0], "draw_prob": probs[1], "away_prob": probs[2],
-            "brier": brier, "log_loss": log_loss,
-            "goal_mae": (abs(model["home_xg"] - actual_home) + abs(model["away_xg"] - actual_away)) / 2,
-            "exact_score": best_score[1] == actual_home and best_score[2] == actual_away
-        })
-
-    if not evaluated:
-        return None, (
-            f"No matches could be evaluated. {skipped} historical match(es) were skipped "
-            "because there was not enough earlier competition and team history."
-        )
-
-    count = len(evaluated)
-    summary = {
-        "evaluated": count,
-        "skipped": skipped,
-        "accuracy": sum(row["actual_outcome"] == row["predicted_outcome"] for row in evaluated) / count,
-        "brier": sum(row["brier"] for row in evaluated) / count,
-        "log_loss": sum(row["log_loss"] for row in evaluated) / count,
-        "goal_mae": sum(row["goal_mae"] for row in evaluated) / count,
-        "exact_score_rate": sum(row["exact_score"] for row in evaluated) / count,
-        "results": evaluated
-    }
-    for key in ["base_brier", "base_log_loss"] + [m + s for m in MARKETS for s in ("_brier", "_base_brier")]:
-        summary[key] = sum(row[key] for row in evaluated) / count
-    summary["markets"] = [{
-        "Market": m, "Hit rate %": round(100 * sum((r[m + "_prob"] >= 0.5) == r[m + "_actual"] for r in evaluated) / count, 1),
-        "Model Brier": round(summary[m + "_brier"], 4), "Baseline Brier": round(summary[m + "_base_brier"], 4)
-    } for m in MARKETS]
-    summary["calibration"] = calibration_table(evaluated)
-    return summary, None
-
-
-def parse_utc(text):
-    value = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-
-
-def classify_timing(created, match_date, version, kickoff_utc=None, created_utc=None):
-    """'prospective' only when saving provably happened before kickoff."""
-    if (version or "").endswith("-retrospective"):
-        return "retrospective"
-    try:
-        if created_utc:
-            earliest = latest = parse_utc(created_utc)
-        else:
-            # Old records hold server local time in an unknown zone (UTC-12 to UTC+14).
-            local = parse_utc(created)
-            earliest, latest = local - timedelta(hours=14), local + timedelta(hours=12)
-        if kickoff_utc:
-            kickoff = parse_utc(kickoff_utc)
-            if latest < kickoff:
-                return "prospective"
-            return "retrospective" if earliest >= kickoff else "unverified"
-        return "retrospective" if earliest.date() > date.fromisoformat(match_date) else "unverified"
-    except (AttributeError, TypeError, ValueError):
-        return "unverified"
-
-
-def same_fixture(a, b):
-    """Each argument is (competition, home, away, match_date, fixture_id)."""
-    if a[3] != b[3]:
-        return False
-    if a[4] is not None and b[4] is not None:
-        return str(a[4]) == str(b[4])
-    return a[0] == b[0] and (norm_team(a[1]), norm_team(a[2])) == (norm_team(b[1]), norm_team(b[2]))
-
-
-def fixture_of(row):
-    return (row[1], row[2], row[3], row[4], row[18])
-
-
-def split_duplicates(rows):
-    """First saved record per fixture, then the later extras. Nothing is changed in the database."""
-    seen, first, extra = [], [], []
-    for r in sorted(reversed(list(rows)), key=lambda r: r[5] or ""):
-        (extra if any(same_fixture(fixture_of(r), x) for x in seen) else first).append(r)
-        seen.append(fixture_of(r))
-    return first, extra
-
-
-def tracker_groups(rows):
-    groups = {name: [] for name in ("prospective", "retrospective", "unverified")}
-    for r in rows:
-        groups[classify_timing(r[5], r[4], r[15], r[16], r[17])].append(r)
-    stats = {}
-    for name, items in groups.items():
-        items, extra = split_duplicates(items)
-        done = [r for r in items if r[10] is not None and r[11] is not None]
-        hits, brier = 0, 0.0
-        for r in done:
-            actual = 0 if r[10] > r[11] else (1 if r[10] == r[11] else 2)
-            probs = r[6:9]
-            hits += max(range(3), key=lambda i: probs[i]) == actual
-            brier += sum((p - (i == actual)) ** 2 for i, p in enumerate(probs))
-        stats[name] = {"saved": len(items), "extra": len(extra), "extra_ids": [r[0] for r in extra], "evaluated": len(done),
-                       "accuracy": hits / len(done) if done else None,
-                       "brier": brier / len(done) if done else None}
-    return stats
-
-
-def lookup_kickoff(competition, home, away, match_date, token):
-    code = COMPETITION_CODES.get(competition)
-    if not code or not token:
-        return None, None, None
-    payload, error = fetch_fixtures(code, match_date - timedelta(days=1), match_date + timedelta(days=1), token)
-    if error:
-        return None, None, None
-    matches = payload.get("matches", [])
-    keys = (resolve_team(matches, home), resolve_team(matches, away))
-    for m in matches:
-        if ((m.get("utcDate") or "")[:10] == str(match_date)
-                and (team_key(m.get("homeTeam") or {}), team_key(m.get("awayTeam") or {})) == keys):
-            return m.get("utcDate"), m.get("status"), m.get("id")
-    return None, None, None
-
-
-def save_prediction(competition, home, away, match_date, model, kickoff=None, status=None, fixture_id=None, allow_revision=False):
+def save_prediction(competition, home, away, match_date, model):
     pid = str(uuid.uuid4())
-    made = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    version = "V4.0-S1-Poisson"
-    if status in ("IN_PLAY", "PAUSED", "FINISHED", "AWARDED", "SUSPENDED"):
-        version += "-retrospective"
-    elif status in ("POSTPONED", "CANCELLED"):
-        kickoff = None
-    # An unconfirmed 00:00 time that has passed proves nothing either way.
-    if status == "SCHEDULED" and kickoff and kickoff.endswith("T00:00:00Z") and parse_utc(made) >= parse_utc(kickoff):
-        kickoff = None
     best = model["scores"][0]
     with connect() as conn:
-        # Lock first so two quick saves cannot both pass the check.
-        conn.execute("BEGIN IMMEDIATE")
-        new_fixture = (competition, home, away, str(match_date), fixture_id)
-        forecast = (model["home_prob"], model["draw_prob"], model["away_prob"])
-        existing = [r for r in conn.execute("""SELECT competition, home, away, match_date, fixture_id,
-                    home_prob, draw_prob, away_prob FROM predictions""") if same_fixture(new_fixture, r[:5])]
-        identical = any(all(abs(a - b) < 1e-9 for a, b in zip(forecast, r[5:])) for r in existing)
-        if identical or (existing and not allow_revision):
-            return None
         conn.execute("""
         INSERT INTO predictions
         (id, competition, home, away, match_date, created, model_version,
-         home_prob, draw_prob, away_prob, home_xg, away_xg, predicted_score, created_utc, kickoff_utc, fixture_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         home_prob, draw_prob, away_prob, home_xg, away_xg, predicted_score)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             pid, competition, home, away, str(match_date),
-            datetime.now().isoformat(timespec="seconds"), version,
+            datetime.now().isoformat(timespec="seconds"), "V3.4-Poisson",
             model["home_prob"], model["draw_prob"], model["away_prob"],
-            model["home_xg"], model["away_xg"], f"{best[1]}-{best[2]}", made, kickoff, fixture_id
+            model["home_xg"], model["away_xg"], f"{best[1]}-{best[2]}"
         ))
     return pid
 
@@ -738,8 +456,8 @@ def list_predictions():
         return conn.execute("""
         SELECT id, competition, home, away, match_date, created,
                home_prob, draw_prob, away_prob, predicted_score,
-               actual_home, actual_away, evaluated, home_xg, away_xg, model_version, kickoff_utc, created_utc, fixture_id
-        FROM predictions ORDER BY created DESC, rowid DESC
+               actual_home, actual_away, evaluated, home_xg, away_xg
+        FROM predictions ORDER BY created DESC
         """).fetchall()
 
 
@@ -747,7 +465,7 @@ def competitions_needing_evaluation():
     with connect() as conn:
         rows = conn.execute("""
         SELECT DISTINCT competition FROM predictions
-        WHERE actual_home IS NULL OR kickoff_utc IS NULL OR fixture_id IS NULL
+        WHERE actual_home IS NULL
         """).fetchall()
     return [row[0] for row in rows]
 
@@ -756,28 +474,22 @@ def evaluate_predictions(matches):
     updates = 0
     with connect() as conn:
         rows = conn.execute("""
-        SELECT id, competition, home, away, match_date, kickoff_utc, actual_home
-        FROM predictions WHERE actual_home IS NULL OR kickoff_utc IS NULL OR fixture_id IS NULL
+        SELECT id, competition, home, away, match_date
+        FROM predictions WHERE actual_home IS NULL
         """).fetchall()
-        for pid, competition, home, away, match_date, stored, known in rows:
+        for pid, competition, home, away, match_date in rows:
             code = COMPETITION_CODES.get(competition)
             if not code:
                 continue
             for m in matches:
                 if (m.get("competition") or {}).get("code") != code:
                     continue
-                if (resolve_team([m], home) != team_key(m.get("homeTeam") or {})
-                        or resolve_team([m], away) != team_key(m.get("awayTeam") or {})):
+                if (m.get("homeTeam") or {}).get("name") != home or (m.get("awayTeam") or {}).get("name") != away:
                     continue
                 if (m.get("utcDate") or "")[:10] != match_date:
                     continue
-                times = [t for t in (stored, m.get("utcDate")) if t and "T" in t]
-                if times:
-                    # Keep the earlier time if the fixture was rescheduled.
-                    conn.execute("UPDATE predictions SET kickoff_utc=? WHERE id=?", (min(times, key=parse_utc), pid))
-                conn.execute("UPDATE predictions SET fixture_id=COALESCE(fixture_id, ?) WHERE id=?", (m.get("id"), pid))
                 goals = match_goals(m)
-                if goals is not None and known is None:
+                if goals is not None:
                     conn.execute(
                         "UPDATE predictions SET actual_home=?, actual_away=?, evaluated=? WHERE id=?",
                         (goals[0], goals[1], datetime.now().isoformat(timespec="seconds"), pid)
@@ -847,8 +559,7 @@ defaults = {
     "mid": str(uuid.uuid4()), "home": "", "away": "",
     "competition": "Premier League", "match_date": date.today(),
     "generated_prompt": "", "loaded_id": None, "page_notice": False,
-    "api_fixtures": [], "api_fixture_labels": [], "model_result": None,
-    "backtest_result": None, "backtest_competition": "Premier League"
+    "api_fixtures": [], "api_fixture_labels": [], "model_result": None
 }
 for key, value in defaults.items():
     if key not in st.session_state:
@@ -873,27 +584,10 @@ div.stButton>button:hover {background:#128454;color:white;}
 </style>
 """, unsafe_allow_html=True)
 
-def use_selected_fixture():
-    # Runs before the page redraws, so widget values may still be changed.
-    idx = st.session_state.api_fixture_labels.index(st.session_state.selected_api_fixture)
-    selected = st.session_state.api_fixtures[idx]
-    st.session_state.home = (selected.get("homeTeam") or {}).get("name", "")
-    st.session_state.away = (selected.get("awayTeam") or {}).get("name", "")
-    raw_date = selected.get("utcDate", "")
-    if raw_date:
-        try:
-            st.session_state.match_date = datetime.fromisoformat(raw_date.replace("Z", "+00:00")).date()
-        except ValueError:
-            pass
-    st.session_state.fixture_applied = True
-
-
 with st.sidebar:
     st.title("⚽ BahiaBet")
-    st.caption("PREDICTION INTELLIGENCE V4.0 · STAGE 1")
-    page = st.radio("Navigation", ["Match Research", "Research History", "Prediction Tracker", "Model Backtesting"])
-    if os.path.exists(DB):
-        st.download_button("⬇ Back up database", db_backup_bytes(), "bahiabet_backup.db")
+    st.caption("PREDICTION INTELLIGENCE V3.4")
+    page = st.radio("Navigation", ["Match Research", "Research History", "Prediction Tracker"])
     st.divider()
     if st.button("＋ New Match", use_container_width=True):
         new_match()
@@ -901,7 +595,7 @@ with st.sidebar:
 
 st.title("⚽ BahiaBet")
 st.caption("FOOTBALL RESEARCH, EVIDENCE & STATISTICAL PREDICTIONS")
-st.caption("VERSION 4.0 STAGE 1 — CORRECTED POISSON MODEL + BACKTESTING")
+st.caption("VERSION 3.4 — POISSON MODEL + CACHED MATCH HISTORY")
 
 if page == "Match Research":
     st.subheader("01 — Match Selection")
@@ -947,9 +641,19 @@ if page == "Match Research":
             if st.session_state.api_fixtures:
                 labels = st.session_state.api_fixture_labels
                 selected_label = st.selectbox("Retrieved fixtures", labels, key="selected_api_fixture")
-                st.button("Use selected fixture", on_click=use_selected_fixture, use_container_width=True)
-                if st.session_state.pop("fixture_applied", False):
+                if st.button("Use selected fixture", use_container_width=True):
+                    idx = labels.index(selected_label)
+                    selected = st.session_state.api_fixtures[idx]
+                    st.session_state.home = (selected.get("homeTeam") or {}).get("name", "")
+                    st.session_state.away = (selected.get("awayTeam") or {}).get("name", "")
+                    raw_date = selected.get("utcDate", "")
+                    if raw_date:
+                        try:
+                            st.session_state.match_date = datetime.fromisoformat(raw_date.replace("Z", "+00:00")).date()
+                        except ValueError:
+                            pass
                     st.success("Teams and date filled from the API fixture.")
+                    st.rerun()
                 with st.expander("View retrieved fixture data"):
                     for match in st.session_state.api_fixtures:
                         st.write(format_fixture(match))
@@ -1084,8 +788,6 @@ if page == "Match Research":
         else:
             st.caption("No cached competition history yet. The first analysis will make one API request.")
         force_refresh = st.checkbox("Refresh historical results now (uses one API request)", value=False)
-        neutral = st.checkbox("Neutral venue (no home advantage)", value=(code == "WC"), key=f"neutral_{code}")
-        inputs = (st.session_state.competition, st.session_state.home, st.session_state.away, str(st.session_state.match_date), neutral)
         if st.button("⚽ Generate Statistical Prediction", use_container_width=True):
             with st.spinner("Loading completed matches and calculating probabilities..."):
                 history_payload, history_error, was_cached = fetch_competition_history(code, token, force=force_refresh)
@@ -1094,21 +796,17 @@ if page == "Match Research":
                 st.session_state.model_result = None
             else:
                 history_matches = history_payload.get("matches", [])
-                model, model_error = poisson_model(history_matches, st.session_state.home, st.session_state.away,
-                                                   before=st.session_state.match_date, neutral=neutral)
+                model, model_error = poisson_model(history_matches, st.session_state.home, st.session_state.away)
                 if model_error:
                     st.error(model_error)
                     st.session_state.model_result = None
                 else:
-                    model["inputs"] = inputs
                     st.session_state.model_result = model
                     st.session_state.model_meta = {
                         "cached": was_cached, "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
                         "matches": len(history_matches), "competition": st.session_state.competition
                     }
         model = st.session_state.model_result
-        if model and model.get("inputs") != inputs:
-            model = None
         if model:
             meta = st.session_state.get("model_meta", {})
             st.success("Prediction calculated from available completed match results.")
@@ -1137,17 +835,9 @@ if page == "Match Research":
                 st.caption("Latest results: " + " · ".join(f"{x['result']} vs {x['opponent']} ({x['gf']}-{x['ga']})" for x in stats["recent"][:5]))
             st.caption(f"Competition baseline: {model['league_home_avg']:.2f} home goals and {model['league_away_avg']:.2f} away goals per match. Completed matches in model sample: {model['finished_count']}.")
             st.info(f"Sample-based confidence label: {model['confidence']}. This is not a calibrated probability of being correct. Model uncertainty remains substantial, especially with few home/away matches.")
-            revise = st.checkbox("Keep a changed forecast as a revision if this fixture is already saved", key="allow_revision")
             if st.button("💾 Save This Prediction", use_container_width=True):
-                args = (st.session_state.competition, st.session_state.home, st.session_state.away, st.session_state.match_date)
-                kickoff, status, fixture_id = lookup_kickoff(*args, token)
-                pid = save_prediction(*args, model, kickoff, status, fixture_id, revise)
-                if pid is None:
-                    st.warning("Not saved: this fixture already has a record. An identical forecast is never saved twice; tick the box above to keep a changed one.")
-                if pid:
-                    st.success("Prediction saved to the Prediction Tracker.")
-                if pid and not kickoff:
-                    st.warning("Kickoff time could not be confirmed. This record will not count as prospective unless a later results refresh proves it.")
+                pid = save_prediction(st.session_state.competition, st.session_state.home, st.session_state.away, st.session_state.match_date, model)
+                st.success("Prediction saved to the Prediction Tracker.")
             st.caption("Method: independent Poisson goal distributions based on competition scoring rates, venue-specific attack/defence, and recency-weighted recent goals. No xG adjustment, player availability adjustment, bookmaker odds or calibration has been applied.")
 
     st.divider()
@@ -1214,95 +904,6 @@ Give a balanced match assessment and explain what could change it. Do not manufa
         st.text_area("Generated Claude Prompt", value=st.session_state.generated_prompt, height=400)
         st.download_button("Download Claude Prompt", st.session_state.generated_prompt, file_name="bahiabet_claude_prompt.txt")
 
-
-elif page == "Model Backtesting":
-    st.subheader("🧪 Historical Model Backtesting")
-    st.write("Tests the corrected Poisson model against completed historical matches using a chronological walk-forward process.")
-    st.warning("A match is predicted using only completed matches from earlier calendar dates. All matches on the target date are excluded from its training data to prevent same-day information leakage.")
-    st.caption("This evaluates historical performance; it does not guarantee future accuracy. Results are not saved to or mixed with your personal Prediction Tracker.")
-
-    token = st.secrets.get("FOOTBALL_DATA_TOKEN", "")
-    supported_competitions = [name for name, code in COMPETITION_CODES.items() if code]
-    selected_backtest_competition = st.selectbox(
-        "Competition to test", supported_competitions, key="backtest_competition"
-    )
-    if not token:
-        st.error("Football-data API token is missing. Add the existing FOOTBALL_DATA_TOKEN secret in Streamlit Cloud.")
-    if st.button("▶ Run Historical Backtest", use_container_width=True, disabled=not bool(token)):
-        code = COMPETITION_CODES[selected_backtest_competition]
-        with st.spinner("Loading cached competition history and running chronological tests..."):
-            history_payload, history_error, was_cached = fetch_competition_history(code, token)
-            if history_error:
-                st.session_state.backtest_result = None
-                st.error(history_error)
-            else:
-                backtest, backtest_error = walk_forward_backtest(history_payload.get("matches", []))
-                if backtest_error:
-                    st.session_state.backtest_result = None
-                    st.warning(backtest_error)
-                else:
-                    st.session_state.backtest_result = backtest
-                    st.session_state.backtest_result_competition = selected_backtest_competition
-                    st.session_state.backtest_cache_used = was_cached
-
-    result = st.session_state.get("backtest_result")
-    if result:
-        st.divider()
-        st.markdown(f"**Results: {st.session_state.get('backtest_result_competition', selected_backtest_competition)}**")
-        st.caption(
-            f"Evaluated: {result['evaluated']} | Skipped for insufficient prior data: {result['skipped']} | "
-            f"History cache used: {'Yes' if st.session_state.get('backtest_cache_used') else 'No'}"
-        )
-        m1, m2, m3 = st.columns(3)
-        m1.metric("1X2 accuracy", f"{result['accuracy'] * 100:.1f}%")
-        m2.metric("Mean Brier score ↓", f"{result['brier']:.3f}")
-        m3.metric("Mean log loss ↓", f"{result['log_loss']:.3f}")
-        m4, m5 = st.columns(2)
-        m4.metric("Average goal MAE", f"{result['goal_mae']:.3f}")
-        m5.metric("Exact scoreline rate", f"{result['exact_score_rate'] * 100:.1f}%")
-        st.caption("Brier and log loss are probability-quality metrics (lower is better). Goal MAE is the mean absolute error across the two team-goal estimates. Exact scoreline rate is expected to be low.")
-
-        display_rows = []
-        for row in reversed(result["results"][-100:]):
-            display_rows.append({
-                "Date": row["date"], "Match": f"{row['home']} vs {row['away']}",
-                "Actual": row["actual"], "Model score": row["predicted"],
-                "Actual 1X2": row["actual_outcome"], "Predicted 1X2": row["predicted_outcome"],
-                "Home %": round(row["home_prob"] * 100, 1),
-                "Draw %": round(row["draw_prob"] * 100, 1),
-                "Away %": round(row["away_prob"] * 100, 1)
-            })
-        st.markdown("**Model vs league-frequency baseline (lower is better)**")
-        st.write(f"1X2 Brier {result['brier']:.4f} vs {result['base_brier']:.4f} | Log loss {result['log_loss']:.4f} vs {result['base_log_loss']:.4f}")
-        st.dataframe(result["markets"], use_container_width=True)
-        st.markdown("**Calibration (diagnostic only, no correction applied)**")
-        st.dataframe(result["calibration"], use_container_width=True)
-        dates = [row["date"] for row in result["results"]]
-        st.caption(f"Evaluated dates: {min(dates)} to {max(dates)}")
-        if result["evaluated"] < 200:
-            st.warning("Small sample: do not draw conclusions from these differences.")
-        st.download_button("⬇ Download all backtest rows (CSV)", rows_to_csv(result["results"]), "bahiabet_backtest.csv", "text/csv")
-        st.markdown("**Most recent evaluated matches (up to 100)**")
-        st.dataframe(display_rows, use_container_width=True, hide_index=True)
-        export_rows = [
-            {**row, "home_prob": round(row["home_prob"], 6), "draw_prob": round(row["draw_prob"], 6),
-             "away_prob": round(row["away_prob"], 6), "brier": round(row["brier"], 6),
-             "log_loss": round(row["log_loss"], 6), "goal_mae": round(row["goal_mae"], 6)}
-            for row in result["results"]
-        ]
-        import csv
-        import io
-        output = io.StringIO()
-        fieldnames = list(export_rows[0].keys())
-        writer = csv.DictWriter(output, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(export_rows)
-        st.download_button(
-            "Download full backtest results (CSV)", output.getvalue(),
-            file_name=f"bahiabet_backtest_{st.session_state.get('backtest_result_competition', 'competition').lower().replace(' ', '_')}.csv",
-            mime="text/csv", use_container_width=True
-        )
-
 elif page == "Research History":
     st.subheader("📚 Saved Research Sessions")
     matches = get_matches()
@@ -1355,29 +956,25 @@ elif page == "Prediction Tracker":
     if not predictions:
         st.info("No saved predictions yet. Generate and save a prediction from Match Research.")
     else:
-        labels = {"prospective": "✅ Prospective (saved before kickoff)",
-                  "retrospective": "⏪ Retrospective (saved after kickoff)",
-                  "unverified": "❔ Unverified timing"}
-        groups = tracker_groups(predictions)
-        extras = {pid for g in groups.values() for pid in g["extra_ids"]}
-        for name, g in groups.items():
-            st.markdown(f"**{labels[name]}**")
-            a, b, c, d = st.columns(4)
-            a.metric("Fixtures", g["saved"])
-            b.metric("Evaluated", g["evaluated"])
-            c.metric("1X2 accuracy", "—" if g["accuracy"] is None else f"{g['accuracy']*100:.1f}%")
-            d.metric("Brier ↓", "—" if g["brier"] is None else f"{g['brier']:.3f}")
-            if g["extra"]:
-                st.caption(f"{g['extra']} extra record(s) for the same fixture kept but not counted.")
-        st.caption("Only the prospective group measures pre-match performance. Each fixture counts once, using the first record saved.")
+        evaluated = [r for r in predictions if r[10] is not None and r[11] is not None]
+        correct = 0
+        brier_values = []
+        for r in evaluated:
+            actual_outcome = "H" if r[10] > r[11] else ("D" if r[10] == r[11] else "A")
+            predicted_outcome = max(zip((r[6], r[7], r[8]), ("H", "D", "A")))[1]
+            correct += predicted_outcome == actual_outcome
+            outcomes = (1 if actual_outcome == "H" else 0, 1 if actual_outcome == "D" else 0, 1 if actual_outcome == "A" else 0)
+            brier_values.append(sum((p - o) ** 2 for p, o in zip((r[6], r[7], r[8]), outcomes)))
+        a, b, c = st.columns(3)
+        a.metric("Saved predictions", len(predictions))
+        b.metric("Evaluated", len(evaluated))
+        c.metric("1X2 accuracy", f"{correct/len(evaluated)*100:.1f}%" if evaluated else "—")
+        if brier_values:
+            st.metric("Mean Brier score (lower is better)", f"{sum(brier_values)/len(brier_values):.3f}")
         for r in predictions:
-            pid, comp, home, away, match_date, created, hp, dp, ap, score, ah, aa, evaluated_at = r[:13]
-            version, kickoff, made, fixture_id = r[15:19]
-            label = labels[classify_timing(created, match_date, version, kickoff, made)]
-            if pid in extras:
-                label += " · duplicate, not counted"
-            with st.expander(f"{home} vs {away} — {match_date} · {label}"):
-                st.caption(f"{comp} | Saved {created} | Model {version}")
+            pid, comp, home, away, match_date, created, hp, dp, ap, score, ah, aa, evaluated_at = r
+            with st.expander(f"{home} vs {away} — {match_date}"):
+                st.caption(f"{comp} | Saved {created} | Model V3.4-Poisson")
                 st.write(f"Forecast: Home {hp*100:.1f}% · Draw {dp*100:.1f}% · Away {ap*100:.1f}%")
                 st.write(f"Expected goals: {home} {r[13]:.2f} · {away} {r[14]:.2f}")
                 st.write(f"Most likely score: {score}")
@@ -1391,4 +988,4 @@ elif page == "Prediction Tracker":
                     st.rerun()
 
 st.divider()
-st.caption("BahiaBet V4.0 Stage 1 | Statistical Prediction, Evidence & Backtesting")
+st.caption("BahiaBet V3.4 | Statistical Prediction & Evidence Intelligence")
