@@ -1,4 +1,3 @@
-
 import streamlit as st
 import sqlite3
 import json
@@ -28,8 +27,10 @@ CATEGORIES = {
     "Competition context": "League position and competition circumstances."
 }
 
+
 def connect():
     return sqlite3.connect(DB)
+
 
 def init_db():
     with connect() as conn:
@@ -57,6 +58,7 @@ def init_db():
                 "ALTER TABLE matches ADD COLUMN research_dates TEXT"
             )
 
+
 def save_match(mid, competition, home, away, match_date,
                research, sources, research_dates):
 
@@ -76,6 +78,7 @@ def save_match(mid, competition, home, away, match_date,
             })
         ))
 
+
 def get_matches():
     with connect() as conn:
         return conn.execute("""
@@ -83,15 +86,18 @@ def get_matches():
         FROM matches ORDER BY updated DESC
         """).fetchall()
 
+
 def get_match(mid):
     with connect() as conn:
         return conn.execute(
             "SELECT * FROM matches WHERE id=?", (mid,)
         ).fetchone()
 
+
 def delete_match(mid):
     with connect() as conn:
         conn.execute("DELETE FROM matches WHERE id=?", (mid,))
+
 
 def valid_urls(text):
     urls = re.findall(r'https?://[^\s,]+', text)
@@ -106,6 +112,62 @@ def valid_urls(text):
             pass
 
     return valid
+
+
+def classify_sources(source_text):
+    """Heuristic publisher classification; it does not verify claims."""
+    urls = valid_urls(source_text)
+
+    if not urls:
+        return ["Unverified / no valid URL"]
+
+    official_domains = {
+        "premierleague.com", "laliga.com", "bundesliga.com",
+        "legaseriea.it", "ligue1.com", "uefa.com", "fifa.com",
+        "thefa.com"
+    }
+
+    data_domains = {
+        "opta.com", "statsperform.com", "statsbomb.com",
+        "sofascore.com", "fotmob.com", "fbref.com"
+    }
+
+    media_domains = {
+        "bbc.com", "bbc.co.uk", "skysports.com", "espn.com",
+        "theguardian.com", "reuters.com", "apnews.com",
+        "independent.co.uk", "nytimes.com", "theathletic.com"
+    }
+
+    results = []
+
+    for url in urls:
+        host = (urlparse(url).hostname or "").lower()
+
+        if host.startswith("www."):
+            host = host[4:]
+
+        def matches(domains):
+            return any(
+                host == d or host.endswith("." + d)
+                for d in domains
+            )
+
+        if matches(official_domains):
+            label = "Official competition / governing body"
+
+        elif matches(data_domains):
+            label = "Recognized data provider"
+
+        elif matches(media_domains):
+            label = "Established media"
+
+        else:
+            label = "Secondary / unverified publisher"
+
+        results.append(f"{host} — {label}")
+
+    return results
+
 
 def analyse_research(research, sources, research_dates):
     total = len(CATEGORIES)
@@ -169,6 +231,7 @@ def analyse_research(research, sources, research_dates):
         "future_dates": future_dates
     }
 
+
 def detect_contradictions(research):
     # Basic keyword screening, not an AI fact-checker.
     pairs = [
@@ -199,6 +262,7 @@ def detect_contradictions(research):
 
     return warnings
 
+
 init_db()
 
 # Session state
@@ -217,28 +281,39 @@ for key, value in defaults.items():
     if key not in st.session_state:
         st.session_state[key] = value
 
+
 if "research" not in st.session_state:
-    st.session_state.research = {k: "" for k in CATEGORIES}
+    st.session_state.research = {
+        k: "" for k in CATEGORIES
+    }
+
 
 if "sources" not in st.session_state:
-    st.session_state.sources = {k: "" for k in CATEGORIES}
+    st.session_state.sources = {
+        k: "" for k in CATEGORIES
+    }
+
 
 if "research_dates" not in st.session_state:
     st.session_state.research_dates = {
         k: date.today() for k in CATEGORIES
     }
 
+
 def sync_widgets():
     for name in CATEGORIES:
         st.session_state["research_" + name] = (
             st.session_state.research[name]
         )
+
         st.session_state["sources_" + name] = (
             st.session_state.sources[name]
         )
+
         st.session_state["date_" + name] = (
             st.session_state.research_dates[name]
         )
+
 
 def new_match():
     st.session_state.mid = str(uuid.uuid4())
@@ -246,14 +321,24 @@ def new_match():
     st.session_state.away = ""
     st.session_state.competition = "Premier League"
     st.session_state.match_date = date.today()
-    st.session_state.research = {k: "" for k in CATEGORIES}
-    st.session_state.sources = {k: "" for k in CATEGORIES}
+
+    st.session_state.research = {
+        k: "" for k in CATEGORIES
+    }
+
+    st.session_state.sources = {
+        k: "" for k in CATEGORIES
+    }
+
     st.session_state.research_dates = {
         k: date.today() for k in CATEGORIES
     }
+
     st.session_state.generated_prompt = ""
     st.session_state.loaded_id = None
+
     sync_widgets()
+
 
 def load_match(mid):
     row = get_match(mid)
@@ -266,10 +351,13 @@ def load_match(mid):
     st.session_state.home = row[2]
     st.session_state.away = row[3]
     st.session_state.match_date = date.fromisoformat(row[4])
+
     st.session_state.research = json.loads(row[5] or "{}")
     st.session_state.sources = json.loads(row[6] or "{}")
 
-    saved_dates = json.loads(row[8] or "{}") if len(row) > 8 else {}
+    saved_dates = json.loads(
+        row[8] or "{}"
+    ) if len(row) > 8 else {}
 
     st.session_state.research = {
         k: st.session_state.research.get(k, "")
@@ -288,14 +376,17 @@ def load_match(mid):
             st.session_state.research_dates[k] = date.fromisoformat(
                 saved_dates.get(k, str(date.today()))
             )
+
         except ValueError:
             st.session_state.research_dates[k] = date.today()
 
     st.session_state.generated_prompt = ""
     st.session_state.loaded_id = mid
+
     sync_widgets()
 
     return True
+
 
 # Design
 st.markdown("""
@@ -311,6 +402,7 @@ div.stButton>button {
 div.stButton>button:hover {background:#128454;color:white;}
 </style>
 """, unsafe_allow_html=True)
+
 
 # Navigation
 with st.sidebar:
@@ -328,9 +420,11 @@ with st.sidebar:
         new_match()
         st.rerun()
 
+
 st.title("⚽ BahiaBet")
 st.caption("FOOTBALL RESEARCH & STATISTICAL ANALYSIS")
 st.caption("VERSION 3 — RESEARCH INTELLIGENCE")
+
 
 # MATCH RESEARCH
 if page == "Match Research":
@@ -343,7 +437,11 @@ if page == "Match Research":
         "International", "Other"
     ]
 
-    st.selectbox("Competition", competitions, key="competition")
+    st.selectbox(
+        "Competition",
+        competitions,
+        key="competition"
+    )
 
     col1, col2 = st.columns(2)
 
@@ -375,6 +473,22 @@ if page == "Match Research":
                 key="sources_" + name
             )
 
+            classifications = classify_sources(
+                st.session_state.get("sources_" + name, "")
+            )
+
+            st.caption(
+                "Automatic publisher classification (domain-based):"
+            )
+
+            for classification in classifications:
+                st.write("• " + classification)
+
+            st.caption(
+                "This identifies the publisher category only; it does not "
+                "verify the article, its accuracy, or whether it supports the claim."
+            )
+
             st.date_input(
                 "Date this information was checked",
                 key="date_" + name
@@ -385,9 +499,11 @@ if page == "Match Research":
         st.session_state.research[name] = st.session_state[
             "research_" + name
         ]
+
         st.session_state.sources[name] = st.session_state[
             "sources_" + name
         ]
+
         st.session_state.research_dates[name] = st.session_state[
             "date_" + name
         ]
@@ -406,7 +522,10 @@ if page == "Match Research":
     st.divider()
     st.subheader("03 — Research Intelligence")
 
-    st.metric("Research Quality Score", f"{analysis['quality']}/100")
+    st.metric(
+        "Research Quality Score",
+        f"{analysis['quality']}/100"
+    )
 
     st.progress(analysis["quality"] / 100)
 
@@ -426,6 +545,7 @@ if page == "Match Research":
         st.warning(
             "Missing research: " + ", ".join(analysis["missing"])
         )
+
     else:
         st.success("All ten research categories are populated.")
 
@@ -452,6 +572,7 @@ if page == "Match Research":
 
         for warning in contradictions:
             st.write("• " + warning)
+
     else:
         st.info(
             "No obvious keyword-based contradictions detected. "
@@ -544,8 +665,20 @@ RESEARCH MATERIAL
                 prompt += str(st.session_state.research_dates[name])
 
                 prompt += "\nSources: "
+
                 prompt += (
                     st.session_state.sources[name] or "NOT PROVIDED"
+                )
+
+                prompt += "\nAutomatic publisher classification: "
+
+                prompt += "; ".join(
+                    classify_sources(st.session_state.sources[name])
+                )
+
+                prompt += (
+                    "\nClassification is domain-based and is not proof "
+                    "of claim accuracy or source relevance."
                 )
 
             prompt += """
@@ -602,6 +735,7 @@ Do not manufacture certainty.
             file_name="bahiabet_claude_prompt.txt"
         )
 
+
 # RESEARCH HISTORY
 elif page == "Research History":
 
@@ -651,6 +785,7 @@ elif page == "Research History":
         )
 
         st.session_state.page_notice = False
+
 
 st.divider()
 st.caption("BahiaBet V3 | Football Research & Analytics")
