@@ -1,0 +1,3 @@
+# app.py needs only Streamlit plus the Python standard library.
+# If your repository already has a requirements.txt, KEEP YOURS.
+streamlit>=1.27
