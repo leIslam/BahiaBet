@@ -467,4 +467,525 @@ def competitions_needing_evaluation():
         SELECT DISTINCT competition FROM predictions
         WHERE actual_home IS NULL
         """).fetchall()
-    return [row[0] for r
+    return [row[0] for row in rows]
+
+
+def evaluate_predictions(matches):
+    updates = 0
+    with connect() as conn:
+        rows = conn.execute("""
+        SELECT id, competition, home, away, match_date
+        FROM predictions WHERE actual_home IS NULL
+        """).fetchall()
+        for pid, competition, home, away, match_date in rows:
+            code = COMPETITION_CODES.get(competition)
+            if not code:
+                continue
+            for m in matches:
+                if (m.get("competition") or {}).get("code") != code:
+                    continue
+                if (m.get("homeTeam") or {}).get("name") != home or (m.get("awayTeam") or {}).get("name") != away:
+                    continue
+                if (m.get("utcDate") or "")[:10] != match_date:
+                    continue
+                goals = match_goals(m)
+                if goals is not None:
+                    conn.execute(
+                        "UPDATE predictions SET actual_home=?, actual_away=?, evaluated=? WHERE id=?",
+                        (goals[0], goals[1], datetime.now().isoformat(timespec="seconds"), pid)
+                    )
+                    updates += 1
+    return updates
+
+
+def sync_widgets():
+    for name in CATEGORIES:
+        st.session_state["research_" + name] = st.session_state.research[name]
+        st.session_state["sources_" + name] = st.session_state.sources[name]
+        st.session_state["date_" + name] = st.session_state.research_dates[name]
+
+
+def new_match():
+    st.session_state.mid = str(uuid.uuid4())
+    st.session_state.home = ""
+    st.session_state.away = ""
+    st.session_state.competition = "Premier League"
+    st.session_state.match_date = date.today()
+    st.session_state.research = {k: "" for k in CATEGORIES}
+    st.session_state.sources = {k: "" for k in CATEGORIES}
+    st.session_state.research_dates = {k: date.today() for k in CATEGORIES}
+    st.session_state.claims = []
+    st.session_state.generated_prompt = ""
+    st.session_state.loaded_id = None
+    st.session_state.api_fixtures = []
+    st.session_state.api_fixture_labels = []
+    st.session_state.model_result = None
+    sync_widgets()
+
+
+def load_match(mid):
+    row = get_match(mid)
+    if not row:
+        return False
+    st.session_state.mid = row[0]
+    st.session_state.competition = row[1]
+    st.session_state.home = row[2]
+    st.session_state.away = row[3]
+    st.session_state.match_date = date.fromisoformat(row[4])
+    st.session_state.research = json.loads(row[5] or "{}")
+    st.session_state.sources = json.loads(row[6] or "{}")
+    saved_dates = json.loads(row[8] or "{}") if len(row) > 8 else {}
+    try:
+        st.session_state.claims = json.loads(row[9] or "[]") if len(row) > 9 else []
+    except (TypeError, json.JSONDecodeError):
+        st.session_state.claims = []
+    st.session_state.research = {k: st.session_state.research.get(k, "") for k in CATEGORIES}
+    st.session_state.sources = {k: st.session_state.sources.get(k, "") for k in CATEGORIES}
+    st.session_state.research_dates = {}
+    for k in CATEGORIES:
+        try:
+            st.session_state.research_dates[k] = date.fromisoformat(saved_dates.get(k, str(date.today())))
+        except ValueError:
+            st.session_state.research_dates[k] = date.today()
+    st.session_state.generated_prompt = ""
+    st.session_state.loaded_id = mid
+    st.session_state.model_result = None
+    sync_widgets()
+    return True
+
+
+init_db()
+defaults = {
+    "mid": str(uuid.uuid4()), "home": "", "away": "",
+    "competition": "Premier League", "match_date": date.today(),
+    "generated_prompt": "", "loaded_id": None, "page_notice": False,
+    "api_fixtures": [], "api_fixture_labels": [], "model_result": None
+}
+for key, value in defaults.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
+if "research" not in st.session_state:
+    st.session_state.research = {k: "" for k in CATEGORIES}
+if "sources" not in st.session_state:
+    st.session_state.sources = {k: "" for k in CATEGORIES}
+if "research_dates" not in st.session_state:
+    st.session_state.research_dates = {k: date.today() for k in CATEGORIES}
+if "claims" not in st.session_state:
+    st.session_state.claims = []
+
+st.markdown("""
+<style>
+.stApp {background:#0b0e13;color:#f1f5f9;}
+.block-container {max-width:1150px;padding-top:2rem;}
+h1,h2,h3 {color:#f8fafc;}
+section[data-testid="stSidebar"] {background:#111722;}
+div.stButton>button {background:#16a36a;color:white;border:0;border-radius:9px;min-height:42px;font-weight:600;}
+div.stButton>button:hover {background:#128454;color:white;}
+</style>
+""", unsafe_allow_html=True)
+
+with st.sidebar:
+    st.title("⚽ BahiaBet")
+    st.caption("PREDICTION INTELLIGENCE V3.4")
+    page = st.radio("Navigation", ["Match Research", "Research History", "Prediction Tracker"])
+    st.divider()
+    if st.button("＋ New Match", use_container_width=True):
+        new_match()
+        st.rerun()
+
+st.title("⚽ BahiaBet")
+st.caption("FOOTBALL RESEARCH, EVIDENCE & STATISTICAL PREDICTIONS")
+st.caption("VERSION 3.4 — POISSON MODEL + CACHED MATCH HISTORY")
+
+if page == "Match Research":
+    st.subheader("01 — Match Selection")
+    competitions = ["Premier League", "La Liga", "Bundesliga", "Serie A", "Ligue 1", "Champions League", "International", "Other"]
+    st.selectbox("Competition", competitions, key="competition")
+    col1, col2 = st.columns(2)
+    with col1:
+        st.text_input("Home team", key="home")
+    with col2:
+        st.text_input("Away team", key="away")
+    st.date_input("Match date", key="match_date")
+
+    st.divider()
+    st.subheader("01B — Automatic Fixture Data")
+    token = st.secrets.get("FOOTBALL_DATA_TOKEN", "")
+    if not token:
+        st.warning("Football-data API token not found. Add FOOTBALL_DATA_TOKEN to Streamlit Cloud → App settings → Secrets.")
+    else:
+        st.caption("Fixture and standings requests are made only when you press their buttons.")
+        code = COMPETITION_CODES.get(st.session_state.competition)
+        if not code:
+            st.info("Automatic fixture lookup is not mapped for this competition. Choose a supported competition.")
+        else:
+            d1, d2 = st.columns(2)
+            with d1:
+                lookup_from = st.date_input("Search from", value=st.session_state.match_date - timedelta(days=3), key="fixture_date_from")
+            with d2:
+                lookup_to = st.date_input("Search to", value=st.session_state.match_date + timedelta(days=3), key="fixture_date_to")
+            if lookup_from > lookup_to:
+                st.error("The start date must be before the end date.")
+            elif st.button("⬇ Fetch Fixtures", use_container_width=True):
+                with st.spinner("Retrieving fixtures..."):
+                    payload, error = fetch_fixtures(code, lookup_from, lookup_to, token)
+                if error:
+                    st.error(error)
+                    st.session_state.api_fixtures = []
+                    st.session_state.api_fixture_labels = []
+                else:
+                    fixtures = payload.get("matches", [])
+                    st.session_state.api_fixtures = fixtures
+                    st.session_state.api_fixture_labels = [format_fixture(m) for m in fixtures]
+                    st.success(f"Retrieved {len(fixtures)} fixture(s).")
+            if st.session_state.api_fixtures:
+                labels = st.session_state.api_fixture_labels
+                selected_label = st.selectbox("Retrieved fixtures", labels, key="selected_api_fixture")
+                if st.button("Use selected fixture", use_container_width=True):
+                    idx = labels.index(selected_label)
+                    selected = st.session_state.api_fixtures[idx]
+                    st.session_state.home = (selected.get("homeTeam") or {}).get("name", "")
+                    st.session_state.away = (selected.get("awayTeam") or {}).get("name", "")
+                    raw_date = selected.get("utcDate", "")
+                    if raw_date:
+                        try:
+                            st.session_state.match_date = datetime.fromisoformat(raw_date.replace("Z", "+00:00")).date()
+                        except ValueError:
+                            pass
+                    st.success("Teams and date filled from the API fixture.")
+                    st.rerun()
+                with st.expander("View retrieved fixture data"):
+                    for match in st.session_state.api_fixtures:
+                        st.write(format_fixture(match))
+            if st.button("Fetch Competition Standings", use_container_width=True):
+                with st.spinner("Retrieving standings..."):
+                    standings_payload, standings_error = fetch_standings(code, token)
+                if standings_error:
+                    st.error(standings_error)
+                else:
+                    tables = standings_payload.get("standings", [])
+                    if not tables:
+                        st.info("No standings table was returned for this competition.")
+                    for table in tables:
+                        st.markdown(f"**{table.get('type', 'Standings')}**")
+                        rows = []
+                        for item in table.get("table", []):
+                            rows.append({
+                                "Position": item.get("position"),
+                                "Team": (item.get("team") or {}).get("name", "Unknown"),
+                                "Played": item.get("playedGames"), "Won": item.get("won"),
+                                "Drawn": item.get("draw"), "Lost": item.get("lost"),
+                                "Points": item.get("points"),
+                                "Goals": f"{item.get('goalsFor', 0)}-{item.get('goalsAgainst', 0)}"
+                            })
+                        if rows:
+                            st.dataframe(rows, use_container_width=True, hide_index=True)
+
+    st.divider()
+    st.subheader("02 — Research Workspace")
+    for name, description in CATEGORIES.items():
+        with st.expander(name):
+            st.caption(description)
+            st.text_area("Research information", key="research_" + name, height=140)
+            st.text_input("Source URLs (include https://)", key="sources_" + name)
+            st.caption("Automatic publisher classification (domain-based):")
+            for classification in classify_sources(st.session_state.get("sources_" + name, "")):
+                st.write("• " + classification)
+            st.caption("This identifies publisher category only; it does not verify the article, its accuracy, or whether it supports the claim.")
+            st.date_input("Date this information was checked", key="date_" + name)
+
+    for name in CATEGORIES:
+        st.session_state.research[name] = st.session_state["research_" + name]
+        st.session_state.sources[name] = st.session_state["sources_" + name]
+        st.session_state.research_dates[name] = st.session_state["date_" + name]
+
+    st.divider()
+    st.subheader("02B — Claim-Level Evidence Register")
+    st.caption("Record one factual claim at a time and attach its own source. Statuses are researcher labels, not automatic verification.")
+    with st.form("claim_evidence_form", clear_on_submit=True):
+        claim_category = st.selectbox("Research category", list(CATEGORIES.keys()))
+        claim_text = st.text_area("Specific claim / finding", placeholder="Example: The club confirmed that the player is unavailable.", height=90)
+        claim_status = st.selectbox("Evidence status", ["Confirmed", "Reported", "Projected", "Predicted", "Inferred", "Unknown", "Disputed"])
+        claim_sources = st.text_input("Source URL(s) for this claim", placeholder="https://...")
+        publication_known = st.checkbox("I know the publication date")
+        publication_date = st.date_input("Publication date", value=date.today(), disabled=not publication_known)
+        claim_checked_date = st.date_input("Date checked", value=date.today())
+        add_claim = st.form_submit_button("＋ Add Evidence Claim", use_container_width=True)
+    if add_claim:
+        if not claim_text.strip():
+            st.error("Enter the claim before adding it.")
+        else:
+            st.session_state.claims.append({
+                "id": str(uuid.uuid4()), "category": claim_category, "text": claim_text.strip(),
+                "status": claim_status, "sources": claim_sources.strip(),
+                "publication_date": str(publication_date) if publication_known else "Unknown",
+                "checked_date": str(claim_checked_date)
+            })
+            st.success("Evidence claim added.")
+            st.rerun()
+    if st.session_state.claims:
+        st.caption(f"Saved in this session: {len(st.session_state.claims)} evidence claim(s)")
+        for claim in st.session_state.claims:
+            with st.container():
+                st.markdown(f"**{claim.get('category', 'Uncategorised')} — {claim.get('status', 'Unknown')}**")
+                st.write(claim.get("text", ""))
+                st.caption("Source(s): " + (claim.get("sources") or "NOT PROVIDED"))
+                st.caption("Published: " + claim.get("publication_date", "Unknown") + " | Checked: " + claim.get("checked_date", "Unknown"))
+                if claim.get("sources"):
+                    for classification in classify_sources(claim["sources"]):
+                        st.caption("Publisher classification: " + classification)
+                if st.button("Remove claim", key="remove_claim_" + claim.get("id", str(uuid.uuid4()))):
+                    st.session_state.claims = [item for item in st.session_state.claims if item.get("id") != claim.get("id")]
+                    st.rerun()
+    else:
+        st.info("No individual evidence claims added yet. Your category research still works as before.")
+    st.caption("A status such as Confirmed is researcher-entered. BahiaBet does not independently verify the article or prove that it supports the claim.")
+
+    analysis = analyse_research(st.session_state.research, st.session_state.sources, st.session_state.research_dates)
+    contradictions = detect_contradictions(st.session_state.research)
+    st.divider()
+    st.subheader("03 — Research Intelligence")
+    st.metric("Research Quality Score", f"{analysis['quality']}/100")
+    st.progress(analysis["quality"] / 100)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Completed", f"{analysis['completed']}/10")
+    c2.metric("Sourced", f"{analysis['sourced']}/10")
+    c3.metric("Fresh", f"{analysis['fresh']}/10")
+    st.caption("Score: 40% completeness + 30% source coverage + 30% freshness. This measures research process, not prediction accuracy.")
+    if analysis["missing"]:
+        st.warning("Missing research: " + ", ".join(analysis["missing"]))
+    else:
+        st.success("All ten research categories are populated.")
+    if analysis["missing_sources"]:
+        st.warning("Research without valid source URLs: " + ", ".join(analysis["missing_sources"]))
+    if analysis["stale"]:
+        st.warning("Information older than 7 days: " + ", ".join(analysis["stale"]))
+    if analysis["future_dates"]:
+        st.warning("Future research dates need checking: " + ", ".join(analysis["future_dates"]))
+    if contradictions:
+        st.warning("Potential contradictions detected:")
+        for warning in contradictions:
+            st.write("• " + warning)
+    else:
+        st.info("No obvious keyword-based contradictions detected. This does not prove research is consistent.")
+
+    # V3.4 Statistical prediction engine
+    st.divider()
+    st.subheader("04 — V3.4 Statistical Prediction Engine")
+    st.write("Uses completed match scores from the selected competition, venue-specific scoring rates, recent form, shrinkage and a Poisson score model.")
+    st.caption("This model does not use xG, injuries, lineups or live tactical data. It must not be treated as a guarantee.")
+    if not token:
+        st.warning("Add the existing FOOTBALL_DATA_TOKEN secret to enable automatic match-history retrieval.")
+    elif not code:
+        st.info("Choose a supported competition to run the model.")
+    elif not st.session_state.home.strip() or not st.session_state.away.strip():
+        st.info("Enter both teams or select a fixture above before generating a prediction.")
+    else:
+        cache_key = f"history:{code}:{(date.today()-timedelta(days=HISTORY_DAYS)).isoformat()}:{date.today().isoformat()}"
+        cached_payload, cached_at = cache_get(cache_key)
+        if cached_payload:
+            st.caption(f"Cached competition history available. Last retrieved: {cached_at.strftime('%Y-%m-%d %H:%M')}.")
+        else:
+            st.caption("No cached competition history yet. The first analysis will make one API request.")
+        force_refresh = st.checkbox("Refresh historical results now (uses one API request)", value=False)
+        if st.button("⚽ Generate Statistical Prediction", use_container_width=True):
+            with st.spinner("Loading completed matches and calculating probabilities..."):
+                history_payload, history_error, was_cached = fetch_competition_history(code, token, force=force_refresh)
+            if history_error:
+                st.error(history_error)
+                st.session_state.model_result = None
+            else:
+                history_matches = history_payload.get("matches", [])
+                model, model_error = poisson_model(history_matches, st.session_state.home, st.session_state.away)
+                if model_error:
+                    st.error(model_error)
+                    st.session_state.model_result = None
+                else:
+                    st.session_state.model_result = model
+                    st.session_state.model_meta = {
+                        "cached": was_cached, "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                        "matches": len(history_matches), "competition": st.session_state.competition
+                    }
+        model = st.session_state.model_result
+        if model:
+            meta = st.session_state.get("model_meta", {})
+            st.success("Prediction calculated from available completed match results.")
+            st.caption(f"Data source: football-data.org | Matches returned: {meta.get('matches', 'cached')} | Cache used: {'Yes' if meta.get('cached') else 'No'}")
+            p1, p2, p3 = st.columns(3)
+            p1.metric(f"{st.session_state.home} win", f"{model['home_prob']*100:.1f}%")
+            p2.metric("Draw", f"{model['draw_prob']*100:.1f}%")
+            p3.metric(f"{st.session_state.away} win", f"{model['away_prob']*100:.1f}%")
+            st.subheader("Expected goals (model estimates, not xG)")
+            x1, x2 = st.columns(2)
+            x1.metric(st.session_state.home, f"{model['home_xg']:.2f}")
+            x2.metric(st.session_state.away, f"{model['away_xg']:.2f}")
+            st.markdown("**Most likely scorelines**")
+            score_cols = st.columns(5)
+            for i, (prob, hg, ag) in enumerate(model["scores"]):
+                score_cols[i].metric(f"{hg} – {ag}", f"{prob*100:.1f}%")
+            st.markdown("**Goal markets (model probabilities)**")
+            g1, g2, g3, g4 = st.columns(4)
+            g1.metric("BTTS — Yes", f"{model['btts']*100:.1f}%")
+            g2.metric("Over 1.5", f"{model['over'][1.5]*100:.1f}%")
+            g3.metric("Over 2.5", f"{model['over'][2.5]*100:.1f}%")
+            g4.metric("Over 3.5", f"{model['over'][3.5]*100:.1f}%")
+            st.markdown("**Recent form (last 10 completed competition matches)**")
+            for label, stats in ((st.session_state.home, model["home_stats"]), (st.session_state.away, model["away_stats"])):
+                st.write(f"**{label}:** {stats['wins']}W – {stats['draws']}D – {stats['losses']}L | Goals: {stats['gf']:.2f} scored / {stats['ga']:.2f} conceded per match | Sample: {stats['n']}")
+                st.caption("Latest results: " + " · ".join(f"{x['result']} vs {x['opponent']} ({x['gf']}-{x['ga']})" for x in stats["recent"][:5]))
+            st.caption(f"Competition baseline: {model['league_home_avg']:.2f} home goals and {model['league_away_avg']:.2f} away goals per match. Completed matches in model sample: {model['finished_count']}.")
+            st.info(f"Sample-based confidence label: {model['confidence']}. This is not a calibrated probability of being correct. Model uncertainty remains substantial, especially with few home/away matches.")
+            if st.button("💾 Save This Prediction", use_container_width=True):
+                pid = save_prediction(st.session_state.competition, st.session_state.home, st.session_state.away, st.session_state.match_date, model)
+                st.success("Prediction saved to the Prediction Tracker.")
+            st.caption("Method: independent Poisson goal distributions based on competition scoring rates, venue-specific attack/defence, and recency-weighted recent goals. No xG adjustment, player availability adjustment, bookmaker odds or calibration has been applied.")
+
+    st.divider()
+    if st.button("💾 Save Match Research", use_container_width=True):
+        if not st.session_state.home.strip() or not st.session_state.away.strip():
+            st.error("Enter both teams before saving.")
+        elif st.session_state.home.strip().lower() == st.session_state.away.strip().lower():
+            st.error("Choose two different teams.")
+        else:
+            save_match(st.session_state.mid, st.session_state.competition, st.session_state.home, st.session_state.away,
+                       st.session_state.match_date, st.session_state.research, st.session_state.sources,
+                       st.session_state.research_dates, st.session_state.claims)
+            st.success("Research saved successfully!")
+
+    st.divider()
+    st.subheader("05 — Claude Prompt Generator")
+    if st.button("Generate Claude Prompt", use_container_width=True):
+        if not st.session_state.home.strip() or not st.session_state.away.strip():
+            st.error("Enter both teams first.")
+        else:
+            prompt = f"""You are an independent expert football statistical analyst.
+
+MATCH INFORMATION
+Competition: {st.session_state.competition}
+Date: {st.session_state.match_date}
+Home: {st.session_state.home}
+Away: {st.session_state.away}
+
+IMPORTANT RULES
+- Never invent missing data or present assumptions as verified facts.
+- Evaluate source reliability and recency; identify contradictions.
+- Distinguish confirmed lineups from predicted lineups.
+- Home/draw/away probabilities must total 100%; explain uncertainty.
+- Do not recommend gambling or treat predictions as guaranteed outcomes.
+
+RESEARCH QUALITY
+Quality score: {analysis['quality']}/100
+Completed: {analysis['completed']}/10 | Sourced: {analysis['sourced']}/10 | Fresh: {analysis['fresh']}/10
+Missing: {', '.join(analysis['missing']) or 'None'}
+Potential contradictions: {chr(10).join(contradictions) or 'None detected by basic keyword screening'}
+
+RESEARCH MATERIAL
+"""
+            for name in CATEGORIES:
+                prompt += f"\n\n## {name}\n{st.session_state.research[name] or 'NOT PROVIDED'}\nResearch date: {st.session_state.research_dates[name]}\nSources: {st.session_state.sources[name] or 'NOT PROVIDED'}\nPublisher classification: {'; '.join(classify_sources(st.session_state.sources[name]))}"
+            prompt += "\n\nCLAIM-LEVEL EVIDENCE REGISTER\n"
+            for claim in st.session_state.claims:
+                prompt += f"\n- {claim.get('category')}: {claim.get('text')}\n  Status (researcher-entered): {claim.get('status')}\n  Sources: {claim.get('sources') or 'NOT PROVIDED'}\n  Publication date: {claim.get('publication_date', 'Unknown')}\n  Checked: {claim.get('checked_date', 'Unknown')}\n"
+            if not st.session_state.claims:
+                prompt += "No individual claims recorded.\n"
+            prompt += """
+AUTOMATIC API DATA
+The app can retrieve fixtures, standings and completed match results from football-data.org when available. Do not assume retrieval succeeded unless the data is shown. This source does not provide all required items such as xG, injuries, lineups or tactics.
+
+REQUIRED ANALYSIS
+Assess recent form, home/away performance, xG if genuinely sourced, injuries, lineups, tactics, head-to-head, rest, competition context, 1X2 probabilities, expected goals, likely scores, goal totals, BTTS, scenarios, confidence and uncertainty.
+Explain methods. Do not calculate unsupported statistics. Separate statistical model outputs from tactical judgment.
+
+FINAL CONCLUSION
+Give a balanced match assessment and explain what could change it. Do not manufacture certainty.
+"""
+            st.session_state.generated_prompt = prompt
+    if st.session_state.generated_prompt:
+        st.text_area("Generated Claude Prompt", value=st.session_state.generated_prompt, height=400)
+        st.download_button("Download Claude Prompt", st.session_state.generated_prompt, file_name="bahiabet_claude_prompt.txt")
+
+elif page == "Research History":
+    st.subheader("📚 Saved Research Sessions")
+    matches = get_matches()
+    if not matches:
+        st.info("No saved matches yet.")
+    else:
+        for row in matches:
+            mid, competition, home, away, match_date, updated = row
+            with st.expander(f"{home} vs {away} — {match_date}"):
+                st.caption(f"{competition} | Last saved: {updated}")
+                col1, col2 = st.columns(2)
+                with col1:
+                    if st.button("Open Research", key="open_" + mid):
+                        if load_match(mid):
+                            st.session_state.page_notice = True
+                            st.rerun()
+                with col2:
+                    if st.button("Delete", key="delete_" + mid):
+                        delete_match(mid)
+                        st.success("Match deleted.")
+                        st.rerun()
+    if st.session_state.page_notice:
+        st.info("Research loaded. Select Match Research in the sidebar to view and edit it.")
+        st.session_state.page_notice = False
+
+elif page == "Prediction Tracker":
+    st.subheader("📈 Prediction Tracker")
+    st.caption("Saved forecasts are compared with completed results when the same match appears in the retrieved competition history.")
+    token = st.secrets.get("FOOTBALL_DATA_TOKEN", "")
+    if st.button("Refresh results and evaluate saved predictions", use_container_width=True):
+        if not token:
+            st.error("Football-data API token is missing.")
+        else:
+            total_updates = 0
+            errors = []
+            competitions_to_check = competitions_needing_evaluation()
+            for competition in competitions_to_check:
+                code = COMPETITION_CODES.get(competition)
+                if not code:
+                    continue
+                payload, error, _ = fetch_competition_history(code, token, force=True)
+                if error:
+                    errors.append(f"{competition}: {error}")
+                else:
+                    total_updates += evaluate_predictions(payload.get("matches", []))
+            st.success(f"Newly evaluated predictions: {total_updates}")
+            for err in errors:
+                st.warning(err)
+    predictions = list_predictions()
+    if not predictions:
+        st.info("No saved predictions yet. Generate and save a prediction from Match Research.")
+    else:
+        evaluated = [r for r in predictions if r[10] is not None and r[11] is not None]
+        correct = 0
+        brier_values = []
+        for r in evaluated:
+            actual_outcome = "H" if r[10] > r[11] else ("D" if r[10] == r[11] else "A")
+            predicted_outcome = max(zip((r[6], r[7], r[8]), ("H", "D", "A")))[1]
+            correct += predicted_outcome == actual_outcome
+            outcomes = (1 if actual_outcome == "H" else 0, 1 if actual_outcome == "D" else 0, 1 if actual_outcome == "A" else 0)
+            brier_values.append(sum((p - o) ** 2 for p, o in zip((r[6], r[7], r[8]), outcomes)))
+        a, b, c = st.columns(3)
+        a.metric("Saved predictions", len(predictions))
+        b.metric("Evaluated", len(evaluated))
+        c.metric("1X2 accuracy", f"{correct/len(evaluated)*100:.1f}%" if evaluated else "—")
+        if brier_values:
+            st.metric("Mean Brier score (lower is better)", f"{sum(brier_values)/len(brier_values):.3f}")
+        for r in predictions:
+            pid, comp, home, away, match_date, created, hp, dp, ap, score, ah, aa, evaluated_at = r
+            with st.expander(f"{home} vs {away} — {match_date}"):
+                st.caption(f"{comp} | Saved {created} | Model V3.4-Poisson")
+                st.write(f"Forecast: Home {hp*100:.1f}% · Draw {dp*100:.1f}% · Away {ap*100:.1f}%")
+                st.write(f"Expected goals: {home} {r[13]:.2f} · {away} {r[14]:.2f}")
+                st.write(f"Most likely score: {score}")
+                if ah is not None:
+                    st.success(f"Actual result: {ah}-{aa}")
+                else:
+                    st.info("Not evaluated yet.")
+                if st.button("Delete prediction", key="delete_prediction_" + pid):
+                    with connect() as conn:
+                        conn.execute("DELETE FROM predictions WHERE id=?", (pid,))
+                    st.rerun()
+
+st.divider()
+st.caption("BahiaBet V3.4 | Statistical Prediction & Evidence Intelligence")
