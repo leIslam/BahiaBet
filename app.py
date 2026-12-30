@@ -1,3 +1,4 @@
+
 import streamlit as st
 import sqlite3
 import json
@@ -7,7 +8,7 @@ from datetime import date, datetime, timedelta
 from urllib.parse import urlparse
 
 st.set_page_config(
-    page_title="BahiaBet V3",
+    page_title="BahiaBet V3.2",
     page_icon="⚽",
     layout="wide"
 )
@@ -27,10 +28,8 @@ CATEGORIES = {
     "Competition context": "League position and competition circumstances."
 }
 
-
 def connect():
     return sqlite3.connect(DB)
-
 
 def init_db():
     with connect() as conn:
@@ -58,16 +57,20 @@ def init_db():
                 "ALTER TABLE matches ADD COLUMN research_dates TEXT"
             )
 
+        if "claims" not in columns:
+            conn.execute(
+                "ALTER TABLE matches ADD COLUMN claims TEXT DEFAULT '[]'"
+            )
 
 def save_match(mid, competition, home, away, match_date,
-               research, sources, research_dates):
+               research, sources, research_dates, claims):
 
     with connect() as conn:
         conn.execute("""
         INSERT OR REPLACE INTO matches
         (id, competition, home, away, match_date,
-         research, sources, updated, research_dates)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         research, sources, updated, research_dates, claims)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             mid, competition, home, away, str(match_date),
             json.dumps(research),
@@ -75,9 +78,9 @@ def save_match(mid, competition, home, away, match_date,
             datetime.now().isoformat(timespec="seconds"),
             json.dumps({
                 k: str(v) for k, v in research_dates.items()
-            })
+            }),
+            json.dumps(claims)
         ))
-
 
 def get_matches():
     with connect() as conn:
@@ -86,18 +89,15 @@ def get_matches():
         FROM matches ORDER BY updated DESC
         """).fetchall()
 
-
 def get_match(mid):
     with connect() as conn:
         return conn.execute(
             "SELECT * FROM matches WHERE id=?", (mid,)
         ).fetchone()
 
-
 def delete_match(mid):
     with connect() as conn:
         conn.execute("DELETE FROM matches WHERE id=?", (mid,))
-
 
 def valid_urls(text):
     urls = re.findall(r'https?://[^\s,]+', text)
@@ -113,11 +113,9 @@ def valid_urls(text):
 
     return valid
 
-
 def classify_sources(source_text):
     """Heuristic publisher classification; it does not verify claims."""
     urls = valid_urls(source_text)
-
     if not urls:
         return ["Unverified / no valid URL"]
 
@@ -126,12 +124,10 @@ def classify_sources(source_text):
         "legaseriea.it", "ligue1.com", "uefa.com", "fifa.com",
         "thefa.com"
     }
-
     data_domains = {
         "opta.com", "statsperform.com", "statsbomb.com",
         "sofascore.com", "fotmob.com", "fbref.com"
     }
-
     media_domains = {
         "bbc.com", "bbc.co.uk", "skysports.com", "espn.com",
         "theguardian.com", "reuters.com", "apnews.com",
@@ -139,28 +135,20 @@ def classify_sources(source_text):
     }
 
     results = []
-
     for url in urls:
         host = (urlparse(url).hostname or "").lower()
-
         if host.startswith("www."):
             host = host[4:]
 
         def matches(domains):
-            return any(
-                host == d or host.endswith("." + d)
-                for d in domains
-            )
+            return any(host == d or host.endswith("." + d) for d in domains)
 
         if matches(official_domains):
             label = "Official competition / governing body"
-
         elif matches(data_domains):
             label = "Recognized data provider"
-
         elif matches(media_domains):
             label = "Established media"
-
         else:
             label = "Secondary / unverified publisher"
 
@@ -231,7 +219,6 @@ def analyse_research(research, sources, research_dates):
         "future_dates": future_dates
     }
 
-
 def detect_contradictions(research):
     # Basic keyword screening, not an AI fact-checker.
     pairs = [
@@ -262,7 +249,6 @@ def detect_contradictions(research):
 
     return warnings
 
-
 init_db()
 
 # Session state
@@ -281,39 +267,31 @@ for key, value in defaults.items():
     if key not in st.session_state:
         st.session_state[key] = value
 
-
 if "research" not in st.session_state:
-    st.session_state.research = {
-        k: "" for k in CATEGORIES
-    }
-
+    st.session_state.research = {k: "" for k in CATEGORIES}
 
 if "sources" not in st.session_state:
-    st.session_state.sources = {
-        k: "" for k in CATEGORIES
-    }
-
+    st.session_state.sources = {k: "" for k in CATEGORIES}
 
 if "research_dates" not in st.session_state:
     st.session_state.research_dates = {
         k: date.today() for k in CATEGORIES
     }
 
+if "claims" not in st.session_state:
+    st.session_state.claims = []
 
 def sync_widgets():
     for name in CATEGORIES:
         st.session_state["research_" + name] = (
             st.session_state.research[name]
         )
-
         st.session_state["sources_" + name] = (
             st.session_state.sources[name]
         )
-
         st.session_state["date_" + name] = (
             st.session_state.research_dates[name]
         )
-
 
 def new_match():
     st.session_state.mid = str(uuid.uuid4())
@@ -321,24 +299,15 @@ def new_match():
     st.session_state.away = ""
     st.session_state.competition = "Premier League"
     st.session_state.match_date = date.today()
-
-    st.session_state.research = {
-        k: "" for k in CATEGORIES
-    }
-
-    st.session_state.sources = {
-        k: "" for k in CATEGORIES
-    }
-
+    st.session_state.research = {k: "" for k in CATEGORIES}
+    st.session_state.sources = {k: "" for k in CATEGORIES}
     st.session_state.research_dates = {
         k: date.today() for k in CATEGORIES
     }
-
+    st.session_state.claims = []
     st.session_state.generated_prompt = ""
     st.session_state.loaded_id = None
-
     sync_widgets()
-
 
 def load_match(mid):
     row = get_match(mid)
@@ -351,13 +320,14 @@ def load_match(mid):
     st.session_state.home = row[2]
     st.session_state.away = row[3]
     st.session_state.match_date = date.fromisoformat(row[4])
-
     st.session_state.research = json.loads(row[5] or "{}")
     st.session_state.sources = json.loads(row[6] or "{}")
 
-    saved_dates = json.loads(
-        row[8] or "{}"
-    ) if len(row) > 8 else {}
+    saved_dates = json.loads(row[8] or "{}") if len(row) > 8 else {}
+    try:
+        st.session_state.claims = json.loads(row[9] or "[]") if len(row) > 9 else []
+    except (TypeError, json.JSONDecodeError):
+        st.session_state.claims = []
 
     st.session_state.research = {
         k: st.session_state.research.get(k, "")
@@ -376,17 +346,14 @@ def load_match(mid):
             st.session_state.research_dates[k] = date.fromisoformat(
                 saved_dates.get(k, str(date.today()))
             )
-
         except ValueError:
             st.session_state.research_dates[k] = date.today()
 
     st.session_state.generated_prompt = ""
     st.session_state.loaded_id = mid
-
     sync_widgets()
 
     return True
-
 
 # Design
 st.markdown("""
@@ -403,11 +370,10 @@ div.stButton>button:hover {background:#128454;color:white;}
 </style>
 """, unsafe_allow_html=True)
 
-
 # Navigation
 with st.sidebar:
     st.title("⚽ BahiaBet")
-    st.caption("RESEARCH INTELLIGENCE V3")
+    st.caption("RESEARCH INTELLIGENCE V3.2")
 
     page = st.radio(
         "Navigation",
@@ -420,11 +386,9 @@ with st.sidebar:
         new_match()
         st.rerun()
 
-
 st.title("⚽ BahiaBet")
 st.caption("FOOTBALL RESEARCH & STATISTICAL ANALYSIS")
-st.caption("VERSION 3 — RESEARCH INTELLIGENCE")
-
+st.caption("VERSION 3.2 — CLAIM-LEVEL EVIDENCE")
 
 # MATCH RESEARCH
 if page == "Match Research":
@@ -437,11 +401,7 @@ if page == "Match Research":
         "International", "Other"
     ]
 
-    st.selectbox(
-        "Competition",
-        competitions,
-        key="competition"
-    )
+    st.selectbox("Competition", competitions, key="competition")
 
     col1, col2 = st.columns(2)
 
@@ -476,14 +436,9 @@ if page == "Match Research":
             classifications = classify_sources(
                 st.session_state.get("sources_" + name, "")
             )
-
-            st.caption(
-                "Automatic publisher classification (domain-based):"
-            )
-
+            st.caption("Automatic publisher classification (domain-based):")
             for classification in classifications:
                 st.write("• " + classification)
-
             st.caption(
                 "This identifies the publisher category only; it does not "
                 "verify the article, its accuracy, or whether it supports the claim."
@@ -499,14 +454,104 @@ if page == "Match Research":
         st.session_state.research[name] = st.session_state[
             "research_" + name
         ]
-
         st.session_state.sources[name] = st.session_state[
             "sources_" + name
         ]
-
         st.session_state.research_dates[name] = st.session_state[
             "date_" + name
         ]
+
+    # Claim-level evidence register
+    st.divider()
+    st.subheader("02B — Claim-Level Evidence Register")
+    st.caption(
+        "Record one factual claim at a time and attach its own source. "
+        "Statuses are researcher labels, not automatic verification."
+    )
+
+    with st.form("claim_evidence_form", clear_on_submit=True):
+        claim_category = st.selectbox(
+            "Research category",
+            list(CATEGORIES.keys()),
+            key="claim_category_input"
+        )
+        claim_text = st.text_area(
+            "Specific claim / finding",
+            placeholder="Example: The club confirmed that the player is unavailable.",
+            height=90,
+            key="claim_text_input"
+        )
+        claim_status = st.selectbox(
+            "Evidence status",
+            ["Confirmed", "Reported", "Projected", "Predicted", "Inferred", "Unknown", "Disputed"],
+            key="claim_status_input"
+        )
+        claim_sources = st.text_input(
+            "Source URL(s) for this claim",
+            placeholder="https://...",
+            key="claim_sources_input"
+        )
+        publication_known = st.checkbox(
+            "I know the publication date",
+            key="claim_publication_known_input"
+        )
+        publication_date = st.date_input(
+            "Publication date",
+            value=date.today(),
+            disabled=not publication_known,
+            key="claim_publication_date_input"
+        )
+        claim_checked_date = st.date_input(
+            "Date checked",
+            value=date.today(),
+            key="claim_checked_date_input"
+        )
+        add_claim = st.form_submit_button("＋ Add Evidence Claim", use_container_width=True)
+
+    if add_claim:
+        if not claim_text.strip():
+            st.error("Enter the claim before adding it.")
+        else:
+            claim_record = {
+                "id": str(uuid.uuid4()),
+                "category": claim_category,
+                "text": claim_text.strip(),
+                "status": claim_status,
+                "sources": claim_sources.strip(),
+                "publication_date": str(publication_date) if publication_known else "Unknown",
+                "checked_date": str(claim_checked_date)
+            }
+            st.session_state.claims.append(claim_record)
+            st.success("Evidence claim added.")
+            st.rerun()
+
+    if st.session_state.claims:
+        st.caption(f"Saved in this session: {len(st.session_state.claims)} evidence claim(s)")
+        for claim in st.session_state.claims:
+            with st.container():
+                st.markdown(f"**{claim.get('category', 'Uncategorised')} — {claim.get('status', 'Unknown')}**")
+                st.write(claim.get("text", ""))
+                st.caption("Source(s): " + (claim.get("sources") or "NOT PROVIDED"))
+                st.caption(
+                    "Published: " + claim.get("publication_date", "Unknown")
+                    + " | Checked: " + claim.get("checked_date", "Unknown")
+                )
+                if claim.get("sources"):
+                    for classification in classify_sources(claim["sources"]):
+                        st.caption("Publisher classification: " + classification)
+                if st.button("Remove claim", key="remove_claim_" + claim.get("id", str(uuid.uuid4()))):
+                    st.session_state.claims = [
+                        item for item in st.session_state.claims
+                        if item.get("id") != claim.get("id")
+                    ]
+                    st.rerun()
+    else:
+        st.info("No individual evidence claims added yet. Your existing category research still works as before.")
+
+    st.caption(
+        "Important: a status such as Confirmed is a label entered by the researcher. "
+        "BahiaBet does not independently verify the article or prove that it supports the claim."
+    )
 
     # Intelligence
     analysis = analyse_research(
@@ -522,10 +567,7 @@ if page == "Match Research":
     st.divider()
     st.subheader("03 — Research Intelligence")
 
-    st.metric(
-        "Research Quality Score",
-        f"{analysis['quality']}/100"
-    )
+    st.metric("Research Quality Score", f"{analysis['quality']}/100")
 
     st.progress(analysis["quality"] / 100)
 
@@ -545,7 +587,6 @@ if page == "Match Research":
         st.warning(
             "Missing research: " + ", ".join(analysis["missing"])
         )
-
     else:
         st.success("All ten research categories are populated.")
 
@@ -572,7 +613,6 @@ if page == "Match Research":
 
         for warning in contradictions:
             st.write("• " + warning)
-
     else:
         st.info(
             "No obvious keyword-based contradictions detected. "
@@ -599,7 +639,8 @@ if page == "Match Research":
                 st.session_state.match_date,
                 st.session_state.research,
                 st.session_state.sources,
-                st.session_state.research_dates
+                st.session_state.research_dates,
+                st.session_state.claims
             )
 
             st.success("Research saved successfully!")
@@ -665,23 +706,44 @@ RESEARCH MATERIAL
                 prompt += str(st.session_state.research_dates[name])
 
                 prompt += "\nSources: "
-
                 prompt += (
                     st.session_state.sources[name] or "NOT PROVIDED"
                 )
-
                 prompt += "\nAutomatic publisher classification: "
-
                 prompt += "; ".join(
                     classify_sources(st.session_state.sources[name])
                 )
-
                 prompt += (
                     "\nClassification is domain-based and is not proof "
                     "of claim accuracy or source relevance."
                 )
 
+            prompt += "\n\nCLAIM-LEVEL EVIDENCE REGISTER\n"
+            if st.session_state.claims:
+                for claim in st.session_state.claims:
+                    prompt += (
+                        f"\n- Category: {claim.get('category', 'Unknown')}"
+                        f"\n  Claim: {claim.get('text', 'NOT PROVIDED')}"
+                        f"\n  Evidence status (researcher-entered): {claim.get('status', 'Unknown')}"
+                        f"\n  Source(s): {claim.get('sources') or 'NOT PROVIDED'}"
+                        f"\n  Publisher classification: "
+                        f"{'; '.join(classify_sources(claim.get('sources', ''))) }"
+                        f"\n  Publication date: {claim.get('publication_date', 'Unknown')}"
+                        f"\n  Date checked: {claim.get('checked_date', 'Unknown')}\n"
+                    )
+            else:
+                prompt += "\nNo individual claims recorded. Do not infer claim-level evidence.\n"
+
             prompt += """
+
+EVIDENCE HANDLING RULES
+- Treat evidence statuses as researcher-entered labels, not independently verified facts.
+- Check whether each cited source actually supports the exact claim.
+- Do not treat publisher classification as proof of article accuracy or claim support.
+- Keep reported, projected, predicted and inferred information distinct from confirmed information.
+- Treat Unknown as missing information, not as a negative finding.
+- Investigate Disputed claims and explain the disagreement without silently choosing a side.
+- Publication date and date checked are different; use both when judging recency.
 
 REQUIRED ANALYSIS
 
@@ -735,7 +797,6 @@ Do not manufacture certainty.
             file_name="bahiabet_claude_prompt.txt"
         )
 
-
 # RESEARCH HISTORY
 elif page == "Research History":
 
@@ -786,6 +847,5 @@ elif page == "Research History":
 
         st.session_state.page_notice = False
 
-
 st.divider()
-st.caption("BahiaBet V3 | Football Research & Analytics")
+st.caption("BahiaBet V3.2 | Football Research & Evidence Intelligence")
