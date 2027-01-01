@@ -996,9 +996,12 @@ with st.sidebar:
     use_xg = st.checkbox("Blend match xG (Premier League, test)", value=False, key="use_xg")
     xg_rows = []
     if use_xg:
-        upload = st.file_uploader("football-data.co.uk E0.csv (this season)", type=["csv"], key="xg_csv")
+        upload = st.file_uploader("football-data.co.uk E0.csv (this season)", key="xg_csv")
         if upload is not None:
-            xg_rows, unknown_teams = parse_xg_csv(upload.getvalue())
+            try:
+                xg_rows, unknown_teams = parse_xg_csv(upload.getvalue())
+            except csv.Error:
+                xg_rows, unknown_teams = [], []  # wrong kind of file
             if unknown_teams:
                 st.warning("Team names not recognised, matches skipped: " + ", ".join(unknown_teams))
             if xg_rows:
@@ -1184,7 +1187,7 @@ if page == "Match Research":
     st.divider()
     st.subheader("04 — Statistical Prediction Engine")
     st.write("Uses completed match scores from the selected competition, venue-specific scoring rates, recent form, shrinkage and a Poisson score model.")
-    xg_active = bool(xg_rows) and code == "PL"
+    xg_active = bool(xg_rows) and COMPETITION_CODES.get(st.session_state.competition) == "PL"
     st.caption(("Match xG is blended in (test). " if xg_active else "This model does not use xG. ")
                + "It does not use injuries, lineups or live tactical data. It must not be treated as a guarantee.")
     if not token:
