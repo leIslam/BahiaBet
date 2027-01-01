@@ -334,17 +334,70 @@ def match_goals(match):
         return None
 
 
+# Optional match-xG blend (football-data.co.uk Premier League file). Off by default.
+XG_WEIGHT = 0.5
+XG_CSV_NAMES = {
+    "Arsenal": "Arsenal FC", "Aston Villa": "Aston Villa FC", "Bournemouth": "AFC Bournemouth",
+    "Brentford": "Brentford FC", "Brighton": "Brighton & Hove Albion FC", "Burnley": "Burnley FC",
+    "Chelsea": "Chelsea FC", "Coventry": "Coventry City FC", "Crystal Palace": "Crystal Palace FC",
+    "Everton": "Everton FC", "Fulham": "Fulham FC", "Hull": "Hull City AFC", "Ipswich": "Ipswich Town FC",
+    "Leeds": "Leeds United FC", "Liverpool": "Liverpool FC", "Man City": "Manchester City FC",
+    "Man United": "Manchester United FC", "Newcastle": "Newcastle United FC",
+    "Nott'm Forest": "Nottingham Forest FC", "Sunderland": "Sunderland AFC",
+    "Tottenham": "Tottenham Hotspur FC", "West Ham": "West Ham United FC",
+    "Wolves": "Wolverhampton Wanderers FC"
+}
+
+
+def parse_xg_csv(raw):
+    """Read match xG from a football-data.co.uk file. Unknown team names are reported, never guessed."""
+    rows, unknown = [], set()
+    for line in csv.DictReader(io.StringIO(raw.decode("utf-8-sig", errors="replace"))):
+        try:
+            day = datetime.strptime(line["Date"].strip(), "%d/%m/%Y").date()
+            xg = (float(line["HxG"]), float(line["AxG"]))
+            names = (line["HomeTeam"].strip(), line["AwayTeam"].strip())
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if not all(math.isfinite(v) and v >= 0 for v in xg):
+            continue
+        unknown.update(n for n in names if n not in XG_CSV_NAMES)
+        if all(n in XG_CSV_NAMES for n in names):
+            home, away = (norm_team(XG_CSV_NAMES[n]) for n in names)
+            rows.append((home, away, day, xg))
+    return rows, sorted(unknown)
+
+
+def attach_xg(matches, rows):
+    """Return copies of finished matches with their xG added (same teams, date within one day)."""
+    index = {}
+    for home, away, day, xg in rows:
+        index.setdefault((home, away), []).append((day, xg))
+    out = []
+    for m in matches:
+        key = tuple(norm_team((m.get(side) or {}).get("name")) for side in ("homeTeam", "awayTeam"))
+        try:
+            played = date.fromisoformat((m.get("utcDate") or "")[:10])
+        except ValueError:
+            played = None
+        found = [xg for day, xg in index.get(key, []) if played and abs((day - played).days) <= 1]
+        if len(found) == 1 and match_goals(m) is not None:
+            m = dict(m, xg=found[0])
+        out.append(m)
+    return out
+
+
 def weighted_average(values, weights):
     if not values:
         return None
     return sum(v * w for v, w in zip(values, weights)) / sum(weights)
 
 
-def summarize_team(matches, team_name):
+def summarize_team(matches, team_name, goals_of=None):
     relevant = []
     key = resolve_team(matches, team_name)
     for m in team_matches(matches, team_name):
-        goals = match_goals(m)
+        goals = (goals_of or match_goals)(m)
         if goals is None:
             continue
         hname = (m.get("homeTeam") or {}).get("name", "")
@@ -384,7 +437,7 @@ def poisson_prob(k, lam):
     return math.exp(-lam) * (lam ** k) / math.factorial(k)
 
 
-def poisson_model(matches, home_name, away_name, before=None, neutral=False):
+def poisson_model(matches, home_name, away_name, before=None, neutral=False, xg_weight=0.0):
     if before:
         cut = str(before)[:10]
         eve = str(date.fromisoformat(cut) - timedelta(days=1))
@@ -400,8 +453,25 @@ def poisson_model(matches, home_name, away_name, before=None, neutral=False):
     if len(finished) < 20:
         return None, "Not enough completed competition matches to build a dependable league baseline (minimum 20)."
 
-    league_home = sum(x[1] for x in finished) / len(finished)
-    league_away = sum(x[2] for x in finished) / len(finished)
+    # With xg_weight 0 (the default) every rate below uses real goals only.
+    with_xg = [x for x in finished if xg_weight and x[0].get("xg")]
+    xg_total = sum(sum(x[0]["xg"]) for x in with_xg)
+    rate_goals = match_goals
+    if xg_total > 0:
+        conversion = sum(x[1] + x[2] for x in with_xg) / xg_total  # earlier matches only
+
+        def rate_goals(m):
+            goals = match_goals(m)
+            if goals is None or not m.get("xg"):
+                return goals
+            return tuple((1 - xg_weight) * g + xg_weight * conversion * x for g, x in zip(goals, m["xg"]))
+    else:
+        with_xg = []
+
+    real_home = sum(x[1] for x in finished) / len(finished)
+    real_away = sum(x[2] for x in finished) / len(finished)
+    league_home = sum(rate_goals(x[0])[0] for x in finished) / len(finished)
+    league_away = sum(rate_goals(x[0])[1] for x in finished) / len(finished)
     if league_home <= 0 or league_away <= 0:
         return None, "The competition scoring baseline is invalid."
 
@@ -412,10 +482,16 @@ def poisson_model(matches, home_name, away_name, before=None, neutral=False):
     aws = summarize_team(matches, away_name)
     if hs["n"] < 3 or aws["n"] < 3:
         return None, "Not enough recent results for both teams (at least 3 each are required)."
+    # Rates for the calculation; hs and aws keep the real scores shown on screen.
+    rate_hs, rate_aws = hs, aws
+    if with_xg:
+        rate_hs = summarize_team(matches, home_name, rate_goals)
+        rate_aws = summarize_team(matches, away_name, rate_goals)
 
     if neutral:
         league_home = league_away = (league_home + league_away) / 2
-        for st_ in (hs, aws):
+        real_home = real_away = (real_home + real_away) / 2
+        for st_ in (rate_hs, rate_aws):
             n = len(st_["all"])
             gf = sum(x["gf"] for x in st_["all"]) / n
             ga = sum(x["ga"] for x in st_["all"]) / n
@@ -428,16 +504,16 @@ def poisson_model(matches, home_name, away_name, before=None, neutral=False):
             return baseline
         return (observed * n + baseline * prior) / (n + prior)
 
-    h_attack = blend(hs["home_gf"], league_home, hs["home_n"])
-    h_defence = blend(hs["home_ga"], league_away, hs["home_n"])
-    a_attack = blend(aws["away_gf"], league_away, aws["away_n"])
-    a_defence = blend(aws["away_ga"], league_home, aws["away_n"])
+    h_attack = blend(rate_hs["home_gf"], league_home, rate_hs["home_n"])
+    h_defence = blend(rate_hs["home_ga"], league_away, rate_hs["home_n"])
+    a_attack = blend(rate_aws["away_gf"], league_away, rate_aws["away_n"])
+    a_defence = blend(rate_aws["away_ga"], league_home, rate_aws["away_n"])
 
     # Recent weighted form adds a limited adjustment; it cannot dominate the venue baseline.
-    h_form_attack = blend(hs["weighted_gf"], league_home, hs["n"], prior=8)
-    h_form_defence = blend(hs["weighted_ga"], league_away, hs["n"], prior=8)
-    a_form_attack = blend(aws["weighted_gf"], league_away, aws["n"], prior=8)
-    a_form_defence = blend(aws["weighted_ga"], league_home, aws["n"], prior=8)
+    h_form_attack = blend(rate_hs["weighted_gf"], league_home, rate_hs["n"], prior=8)
+    h_form_defence = blend(rate_hs["weighted_ga"], league_away, rate_hs["n"], prior=8)
+    a_form_attack = blend(rate_aws["weighted_gf"], league_away, rate_aws["n"], prior=8)
+    a_form_defence = blend(rate_aws["weighted_ga"], league_home, rate_aws["n"], prior=8)
 
     home_attack_ratio = 0.70 * (h_attack / league_home) + 0.30 * (h_form_attack / league_home)
     home_def_ratio = 0.70 * (h_defence / league_away) + 0.30 * (h_form_defence / league_away)
@@ -472,7 +548,7 @@ def poisson_model(matches, home_name, away_name, before=None, neutral=False):
         "home_prob": home_win, "draw_prob": draw, "away_prob": away_win,
         "btts": btts, "over": over, "scores": scores,
         "home_stats": hs, "away_stats": aws,
-        "league_home_avg": league_home, "league_away_avg": league_away,
+        "league_home_avg": real_home, "league_away_avg": real_away, "xg_matches": len(with_xg),
         "finished_count": len(finished), "confidence": confidence,
         "matrix": matrix
     }
@@ -523,7 +599,7 @@ def db_backup_bytes():
     return data
 
 
-def walk_forward_backtest(matches):
+def walk_forward_backtest(matches, xg_weight=0.0):
     """Evaluate the existing Poisson model on past matches without future-data leakage.
 
     For each target match, the model only receives completed matches from strictly
@@ -548,7 +624,7 @@ def walk_forward_backtest(matches):
         away_name = (target.get("awayTeam") or {}).get("name", "")
         model, error = poisson_model(
             prior_matches, team_key(target.get("homeTeam") or {}), team_key(target.get("awayTeam") or {}),
-            neutral=(target.get("competition") or {}).get("code") == "WC")
+            neutral=(target.get("competition") or {}).get("code") == "WC", xg_weight=xg_weight)
         if error or not model:
             skipped += 1
             continue
@@ -572,6 +648,8 @@ def walk_forward_backtest(matches):
             base = (sum(test(h, a) for h, a in prior) + 1) / (n + 2)
             extra.update({name + "_prob": p, name + "_actual": outcome,
                           name + "_brier": (p - outcome) ** 2, name + "_base_brier": (base - outcome) ** 2})
+        if xg_weight:
+            extra["xg_matches"] = model["xg_matches"]
         evaluated.append({**extra,
             "date": match_day,
             "home": home_name,
@@ -611,6 +689,24 @@ def walk_forward_backtest(matches):
     } for m in MARKETS]
     summary["calibration"] = calibration_table(evaluated)
     return summary, None
+
+
+def compare_backtests(current, new):
+    """Current model against the xG blend on exactly the same matches. Lower is better."""
+    base = {(r["date"], r["home"], r["away"]): r for r in current["results"]}
+    pairs = [(base[(r["date"], r["home"], r["away"])], r) for r in new["results"]
+             if (r["date"], r["home"], r["away"]) in base]
+    table = []
+    for label, group in (("All tested", pairs), ("xG in history", [p for p in pairs if p[1]["xg_matches"]])):
+        if not group:
+            continue
+        for measure, key in (("1X2 Brier", "brier"), ("1X2 log loss", "log_loss"), ("Over 2.5 Brier", "over2.5_brier")):
+            old = sum(p[0][key] for p in group) / len(group)
+            blend = sum(p[1][key] for p in group) / len(group)
+            better = "Same" if abs(old - blend) < 0.00005 else ("With xG" if blend < old else "Current")
+            table.append({"Matches": f"{label} ({len(group)})", "Measure": measure,
+                          "Current": round(old, 4), "With xG": round(blend, 4), "Better": better})
+    return table
 
 
 def parse_utc(text):
@@ -701,6 +797,8 @@ def save_prediction(competition, home, away, match_date, model, kickoff=None, st
     pid = str(uuid.uuid4())
     made = datetime.now(timezone.utc).isoformat(timespec="seconds")
     version = "V4.0-S1-Poisson"
+    if model.get("xg_matches"):
+        version += "-xG50"
     if status in ("IN_PLAY", "PAUSED", "FINISHED", "AWARDED", "SUSPENDED"):
         version += "-retrospective"
     elif status in ("POSTPONED", "CANCELLED"):
@@ -895,6 +993,21 @@ with st.sidebar:
     if os.path.exists(DB):
         st.download_button("⬇ Back up database", db_backup_bytes(), "bahiabet_backup.db")
     st.divider()
+    use_xg = st.checkbox("Blend match xG (Premier League, test)", value=False, key="use_xg")
+    xg_rows = []
+    if use_xg:
+        upload = st.file_uploader("football-data.co.uk E0.csv (this season)", type=["csv"], key="xg_csv")
+        if upload is not None:
+            xg_rows, unknown_teams = parse_xg_csv(upload.getvalue())
+            if unknown_teams:
+                st.warning("Team names not recognised, matches skipped: " + ", ".join(unknown_teams))
+            if xg_rows:
+                st.caption(f"{len(xg_rows)} matches with xG read.")
+            else:
+                st.warning("No xG found in this file.")
+        else:
+            st.caption("Upload the file to turn the blend on.")
+    st.divider()
     if st.button("＋ New Match", use_container_width=True):
         new_match()
         st.rerun()
@@ -1071,7 +1184,9 @@ if page == "Match Research":
     st.divider()
     st.subheader("04 — Statistical Prediction Engine")
     st.write("Uses completed match scores from the selected competition, venue-specific scoring rates, recent form, shrinkage and a Poisson score model.")
-    st.caption("This model does not use xG, injuries, lineups or live tactical data. It must not be treated as a guarantee.")
+    xg_active = bool(xg_rows) and code == "PL"
+    st.caption(("Match xG is blended in (test). " if xg_active else "This model does not use xG. ")
+               + "It does not use injuries, lineups or live tactical data. It must not be treated as a guarantee.")
     if not token:
         st.warning("Add the existing FOOTBALL_DATA_TOKEN secret to enable automatic match-history retrieval.")
     elif not code:
@@ -1087,7 +1202,8 @@ if page == "Match Research":
             st.caption("No cached competition history yet. The first analysis will make one API request.")
         force_refresh = st.checkbox("Refresh historical results now (uses one API request)", value=False)
         neutral = st.checkbox("Neutral venue (no home advantage)", value=(code == "WC"), key=f"neutral_{code}")
-        inputs = (st.session_state.competition, st.session_state.home, st.session_state.away, str(st.session_state.match_date), neutral)
+        inputs = (st.session_state.competition, st.session_state.home, st.session_state.away, str(st.session_state.match_date), neutral,
+                  tuple(xg_rows) if xg_active else ())
         if st.button("⚽ Generate Statistical Prediction", use_container_width=True):
             with st.spinner("Loading completed matches and calculating probabilities..."):
                 history_payload, history_error, was_cached = fetch_competition_history(code, token, force=force_refresh)
@@ -1096,8 +1212,11 @@ if page == "Match Research":
                 st.session_state.model_result = None
             else:
                 history_matches = history_payload.get("matches", [])
+                if xg_active:
+                    history_matches = attach_xg(history_matches, xg_rows)
                 model, model_error = poisson_model(history_matches, st.session_state.home, st.session_state.away,
-                                                   before=st.session_state.match_date, neutral=neutral)
+                                                   before=st.session_state.match_date, neutral=neutral,
+                                                   xg_weight=XG_WEIGHT if xg_active else 0.0)
                 if model_error:
                     st.error(model_error)
                     st.session_state.model_result = None
@@ -1115,6 +1234,11 @@ if page == "Match Research":
             meta = st.session_state.get("model_meta", {})
             st.success("Prediction calculated from available completed match results.")
             st.caption(f"Data source: football-data.org | Matches returned: {meta.get('matches', 'cached')} | Cache used: {'Yes' if meta.get('cached') else 'No'}")
+            if use_xg:
+                if model["xg_matches"]:
+                    st.caption(f"xG blend ON: {model['xg_matches']} earlier matches had xG.")
+                else:
+                    st.warning("xG switch is on but no xG was used. These are the current model's numbers.")
             p1, p2, p3 = st.columns(3)
             p1.metric(f"{st.session_state.home} win", f"{model['home_prob']*100:.1f}%")
             p2.metric("Draw", f"{model['draw_prob']*100:.1f}%")
@@ -1150,7 +1274,8 @@ if page == "Match Research":
                     st.success("Prediction saved to the Prediction Tracker.")
                 if pid and not kickoff:
                     st.warning("Kickoff time could not be confirmed. This record will not count as prospective unless a later results refresh proves it.")
-            st.caption("Method: independent Poisson goal distributions based on competition scoring rates, venue-specific attack/defence, and recency-weighted recent goals. No xG adjustment, player availability adjustment, bookmaker odds or calibration has been applied.")
+            st.caption("Method: independent Poisson goal distributions based on competition scoring rates, venue-specific attack/defence, and recency-weighted recent goals. " + ("Match xG is blended with goals. " if model["xg_matches"] else "No xG adjustment has been applied. ")
+                       + "No player availability adjustment, bookmaker odds or calibration has been applied.")
 
     st.divider()
     if st.button("💾 Save Match Research", use_container_width=True):
@@ -1239,6 +1364,12 @@ elif page == "Model Backtesting":
                 st.error(history_error)
             else:
                 backtest, backtest_error = walk_forward_backtest(history_payload.get("matches", []))
+                if backtest and xg_rows and code == "PL":
+                    attached = attach_xg(history_payload.get("matches", []), xg_rows)
+                    blended, _ = walk_forward_backtest(attached, XG_WEIGHT)
+                    backtest["xg_rows_used"] = tuple(xg_rows)
+                    backtest["xg_attached"] = sum("xg" in m for m in attached)
+                    backtest["xg_compare"] = compare_backtests(backtest, blended) if blended else []
                 if backtest_error:
                     st.session_state.backtest_result = None
                     st.warning(backtest_error)
@@ -1255,6 +1386,17 @@ elif page == "Model Backtesting":
             f"Evaluated: {result['evaluated']} | Skipped for insufficient prior data: {result['skipped']} | "
             f"History cache used: {'Yes' if st.session_state.get('backtest_cache_used') else 'No'}"
         )
+        if use_xg:
+            if result.get("xg_compare") and result.get("xg_rows_used") == tuple(xg_rows):
+                st.markdown("**Current model vs xG blend (lower is better)**")
+                st.caption(f"xG matched to {result['xg_attached']} of {len(xg_rows)} matches in your file.")
+                if result["xg_attached"]:
+                    st.dataframe(result["xg_compare"], use_container_width=True, hide_index=True)
+                    st.caption("Small differences can be luck. The figures further down are the current model.")
+                else:
+                    st.warning("No xG matched the history, so there is nothing to compare.")
+            else:
+                st.info("To compare, upload the xG file, choose Premier League and run the backtest again.")
         m1, m2, m3 = st.columns(3)
         m1.metric("1X2 accuracy", f"{result['accuracy'] * 100:.1f}%")
         m2.metric("Mean Brier score ↓", f"{result['brier']:.3f}")
