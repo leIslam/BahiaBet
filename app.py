@@ -336,6 +336,9 @@ def match_goals(match):
 
 # Optional match-xG blend (football-data.co.uk Premier League file). Off by default.
 XG_WEIGHT = 0.5
+# Optional "calmer goals" test: halfway to the league goal total, plus a low-score (draw) correction.
+CALM_TOTAL = 0.5
+CALM_RHO = -0.1
 XG_CSV_NAMES = {
     "Arsenal": "Arsenal FC", "Aston Villa": "Aston Villa FC", "Bournemouth": "AFC Bournemouth",
     "Brentford": "Brentford FC", "Brighton": "Brighton & Hove Albion FC", "Burnley": "Burnley FC",
@@ -437,7 +440,7 @@ def poisson_prob(k, lam):
     return math.exp(-lam) * (lam ** k) / math.factorial(k)
 
 
-def poisson_model(matches, home_name, away_name, before=None, neutral=False, xg_weight=0.0):
+def poisson_model(matches, home_name, away_name, before=None, neutral=False, xg_weight=0.0, calm=False):
     if before:
         cut = str(before)[:10]
         eve = str(date.fromisoformat(cut) - timedelta(days=1))
@@ -526,7 +529,18 @@ def poisson_model(matches, home_name, away_name, before=None, neutral=False, xg_
     home_xg = min(4.5, max(0.15, home_xg))
     away_xg = min(4.5, max(0.15, away_xg))
 
+    if calm:
+        # Same share of goals for each side; only the expected total moves.
+        total_goals, league_total = home_xg + away_xg, real_home + real_away
+        scale = max(0.3, league_total + CALM_TOTAL * (total_goals - league_total)) / total_goals
+        home_xg, away_xg = home_xg * scale, away_xg * scale
+
     matrix = [[poisson_prob(i, home_xg) * poisson_prob(j, away_xg) for j in range(MAX_GOALS + 1)] for i in range(MAX_GOALS + 1)]
+    if calm:
+        matrix[0][0] *= 1 - home_xg * away_xg * CALM_RHO
+        matrix[0][1] *= 1 + home_xg * CALM_RHO
+        matrix[1][0] *= 1 + away_xg * CALM_RHO
+        matrix[1][1] *= 1 - CALM_RHO
     total = sum(sum(row) for row in matrix)
     matrix = [[v / total for v in row] for row in matrix]
     home_win = sum(matrix[i][j] for i in range(MAX_GOALS + 1) for j in range(MAX_GOALS + 1) if i > j)
@@ -548,7 +562,7 @@ def poisson_model(matches, home_name, away_name, before=None, neutral=False, xg_
         "home_prob": home_win, "draw_prob": draw, "away_prob": away_win,
         "btts": btts, "over": over, "scores": scores,
         "home_stats": hs, "away_stats": aws,
-        "league_home_avg": real_home, "league_away_avg": real_away, "xg_matches": len(with_xg),
+        "league_home_avg": real_home, "league_away_avg": real_away, "xg_matches": len(with_xg), "calm": calm,
         "finished_count": len(finished), "confidence": confidence,
         "matrix": matrix
     }
@@ -599,7 +613,7 @@ def db_backup_bytes():
     return data
 
 
-def walk_forward_backtest(matches, xg_weight=0.0):
+def walk_forward_backtest(matches, xg_weight=0.0, calm=False):
     """Evaluate the existing Poisson model on past matches without future-data leakage.
 
     For each target match, the model only receives completed matches from strictly
@@ -624,7 +638,7 @@ def walk_forward_backtest(matches, xg_weight=0.0):
         away_name = (target.get("awayTeam") or {}).get("name", "")
         model, error = poisson_model(
             prior_matches, team_key(target.get("homeTeam") or {}), team_key(target.get("awayTeam") or {}),
-            neutral=(target.get("competition") or {}).get("code") == "WC", xg_weight=xg_weight)
+            neutral=(target.get("competition") or {}).get("code") == "WC", xg_weight=xg_weight, calm=calm)
         if error or not model:
             skipped += 1
             continue
@@ -689,6 +703,17 @@ def walk_forward_backtest(matches, xg_weight=0.0):
     } for m in MARKETS]
     summary["calibration"] = calibration_table(evaluated)
     return summary, None
+
+
+def compare_calm(current, calm):
+    """Current model against calmer goals on the same matches. Lower is better."""
+    table = []
+    for measure, key in (("1X2", "brier"), ("Over 1.5", "over1.5_brier"), ("Over 2.5", "over2.5_brier"),
+                         ("Over 3.5", "over3.5_brier"), ("Both teams score", "btts_brier")):
+        old, new = current[key], calm[key]
+        better = "Same" if abs(old - new) < 0.00005 else ("Calmer" if new < old else "Current")
+        table.append({"Market": measure, "Current": round(old, 4), "Calmer": round(new, 4), "Better": better})
+    return table
 
 
 def compare_backtests(current, new):
@@ -799,6 +824,8 @@ def save_prediction(competition, home, away, match_date, model, kickoff=None, st
     version = "V4.0-S1-Poisson"
     if model.get("xg_matches"):
         version += "-xG50"
+    if model.get("calm"):
+        version += "-calm"
     if status in ("IN_PLAY", "PAUSED", "FINISHED", "AWARDED", "SUSPENDED"):
         version += "-retrospective"
     elif status in ("POSTPONED", "CANCELLED"):
@@ -1010,6 +1037,7 @@ with st.sidebar:
                 st.warning("No xG found in this file.")
         else:
             st.caption("Upload the file to turn the blend on.")
+    use_calm = st.checkbox("Calmer goals (test)", value=False, key="use_calm")
     st.divider()
     if st.button("＋ New Match", use_container_width=True):
         new_match()
@@ -1206,7 +1234,7 @@ if page == "Match Research":
         force_refresh = st.checkbox("Refresh historical results now (uses one API request)", value=False)
         neutral = st.checkbox("Neutral venue (no home advantage)", value=(code == "WC"), key=f"neutral_{code}")
         inputs = (st.session_state.competition, st.session_state.home, st.session_state.away, str(st.session_state.match_date), neutral,
-                  tuple(xg_rows) if xg_active else ())
+                  tuple(xg_rows) if xg_active else (), use_calm)
         if st.button("⚽ Generate Statistical Prediction", use_container_width=True):
             with st.spinner("Loading completed matches and calculating probabilities..."):
                 history_payload, history_error, was_cached = fetch_competition_history(code, token, force=force_refresh)
@@ -1219,7 +1247,7 @@ if page == "Match Research":
                     history_matches = attach_xg(history_matches, xg_rows)
                 model, model_error = poisson_model(history_matches, st.session_state.home, st.session_state.away,
                                                    before=st.session_state.match_date, neutral=neutral,
-                                                   xg_weight=XG_WEIGHT if xg_active else 0.0)
+                                                   xg_weight=XG_WEIGHT if xg_active else 0.0, calm=use_calm)
                 if model_error:
                     st.error(model_error)
                     st.session_state.model_result = None
@@ -1237,6 +1265,8 @@ if page == "Match Research":
             meta = st.session_state.get("model_meta", {})
             st.success("Prediction calculated from available completed match results.")
             st.caption(f"Data source: football-data.org | Matches returned: {meta.get('matches', 'cached')} | Cache used: {'Yes' if meta.get('cached') else 'No'}")
+            if model["calm"]:
+                st.caption("Calmer goals ON (test).")
             if use_xg:
                 if model["xg_matches"]:
                     st.caption(f"xG blend ON: {model['xg_matches']} earlier matches had xG.")
@@ -1367,6 +1397,9 @@ elif page == "Model Backtesting":
                 st.error(history_error)
             else:
                 backtest, backtest_error = walk_forward_backtest(history_payload.get("matches", []))
+                if backtest and use_calm:
+                    calmer, _ = walk_forward_backtest(history_payload.get("matches", []), calm=True)
+                    backtest["calm_compare"] = compare_calm(backtest, calmer) if calmer else []
                 if backtest and xg_rows and code == "PL":
                     attached = attach_xg(history_payload.get("matches", []), xg_rows)
                     blended, _ = walk_forward_backtest(attached, XG_WEIGHT)
@@ -1389,6 +1422,13 @@ elif page == "Model Backtesting":
             f"Evaluated: {result['evaluated']} | Skipped for insufficient prior data: {result['skipped']} | "
             f"History cache used: {'Yes' if st.session_state.get('backtest_cache_used') else 'No'}"
         )
+        if use_calm:
+            if result.get("calm_compare"):
+                st.markdown("**Current model vs calmer goals (lower is better)**")
+                st.dataframe(result["calm_compare"], use_container_width=True, hide_index=True)
+                st.caption("Small differences can be luck. The figures further down are the current model.")
+            else:
+                st.info("Run the backtest again to compare calmer goals.")
         if use_xg:
             if result.get("xg_compare") and result.get("xg_rows_used") == tuple(xg_rows):
                 st.markdown("**Current model vs xG blend (lower is better)**")
