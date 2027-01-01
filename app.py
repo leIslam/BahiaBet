@@ -1069,7 +1069,7 @@ if page == "Match Research":
 
     # V3.4 Statistical prediction engine
     st.divider()
-    st.subheader("04 — V3.4 Statistical Prediction Engine")
+    st.subheader("04 — Statistical Prediction Engine")
     st.write("Uses completed match scores from the selected competition, venue-specific scoring rates, recent form, shrinkage and a Poisson score model.")
     st.caption("This model does not use xG, injuries, lineups or live tactical data. It must not be treated as a guarantee.")
     if not token:
@@ -1286,24 +1286,6 @@ elif page == "Model Backtesting":
         st.download_button("⬇ Download all backtest rows (CSV)", rows_to_csv(result["results"]), "bahiabet_backtest.csv", "text/csv")
         st.markdown("**Most recent evaluated matches (up to 100)**")
         st.dataframe(display_rows, use_container_width=True, hide_index=True)
-        export_rows = [
-            {**row, "home_prob": round(row["home_prob"], 6), "draw_prob": round(row["draw_prob"], 6),
-             "away_prob": round(row["away_prob"], 6), "brier": round(row["brier"], 6),
-             "log_loss": round(row["log_loss"], 6), "goal_mae": round(row["goal_mae"], 6)}
-            for row in result["results"]
-        ]
-        import csv
-        import io
-        output = io.StringIO()
-        fieldnames = list(export_rows[0].keys())
-        writer = csv.DictWriter(output, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(export_rows)
-        st.download_button(
-            "Download full backtest results (CSV)", output.getvalue(),
-            file_name=f"bahiabet_backtest_{st.session_state.get('backtest_result_competition', 'competition').lower().replace(' ', '_')}.csv",
-            mime="text/csv", use_container_width=True
-        )
 
 elif page == "Research History":
     st.subheader("📚 Saved Research Sessions")
